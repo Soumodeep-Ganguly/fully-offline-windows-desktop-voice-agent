@@ -1,0 +1,65 @@
+{
+  "profile": "LOW_RESOURCE_CPU",
+  "general": {
+    "start_with_windows": false,
+    "show_floating_widget": true,
+    "widget_position": [20, 120],
+    "theme": "dark",
+    "startup_behavior": "start_in_background"
+  },
+  "voice_input": {
+    "microphone": null,
+    "stt_engine": "whisper",
+    "whisper_model": "small",
+    "language": "en",
+    "cpu_threads": 0,
+    "vad_sensitivity": 0.5,
+    "silence_duration": 0.8,
+    "minimum_speech_duration": 0.3,
+    "maximum_recording_duration": 60,
+    "sample_rate": 16000
+  },
+  "voice_output": {
+    "speaker": null,
+    "tts_engine": "kokoro",
+    "kokoro_voice": "af_heart",
+    "piper_voice": "en_US-lessac-medium",
+    "speed": 1.0,
+    "volume": 1.0
+  },
+  "llm": {
+    "host": "http://127.0.0.1:11434",
+    "agent_model": "nexuz/qwen3.5-agent:4b",
+    "reasoning_model": "qwen3.5:9b",
+    "routing": "auto",
+    "context_size": 4096,
+    "temperature": 0.2,
+    "keep_alive": "10m",
+    "tools_enabled": true
+  },
+  "hotkeys": {
+    "push_to_talk": ["ctrl", "win"],
+    "auto_stop": ["ctrl", "win", "space"],
+    "interrupt": ["ctrl", "win"]
+  },
+  "memory": {
+    "enabled": true,
+    "retention_days": 365,
+    "max_context_memories": 5
+  },
+  "tools": {
+    "shell_enabled": false,
+    "confirm_destructive": true,
+    "default_confirmation": "ask"
+  },
+  "performance": {
+    "whisper_threads": 0,
+    "max_worker_threads": 4,
+    "tts_cache_size": 16,
+    "resource_poll_interval_s": 5
+  },
+  "debug": {
+    "save_recordings": false,
+    "recordings_dir": ""
+  }
+}

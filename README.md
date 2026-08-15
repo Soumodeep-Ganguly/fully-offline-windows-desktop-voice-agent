@@ -1,0 +1,186 @@
+# LocalVoiceAgent
+
+A fully **offline** Windows voice-command agent that runs entirely on CPU,
+designed for a low-resource machine (Intel i7-8650U, 16 GB RAM, **no GPU**).
+
+Speak a command → local Whisper transcribes it → a local Ollama agent decides
+whether tools are needed and executes them → Kokoro speaks the reply. Nothing
+ever leaves your computer.
+
+---
+
+## What it does
+
+| Capability | Implementation |
+|---|---|
+| Speech-to-text | **Whisper** via `faster-whisper` (CTranslate2, int8 CPU — far lighter than torch) |
+| Voice activity detection | **Silero VAD** (ONNX Runtime), ~800 ms silence = speech end |
+| Text-to-speech | **Kokoro** (ONNX, CPU) — Piper as an optional fallback |
+| Agent LLM | **Ollama** — `nexuz/qwen3.5-agent:4b` by default |
+| Deep reasoning model | **Ollama** — `qwen3.5:9b`, routed only when needed |
+| Tool calling | Registered tools only — open/close apps, clipboard, notes, memory, time, system info |
+| Memory | **SQLite** (conversations, messages, memories, notes, install history) |
+| UI | PySide6 floating always-on-top widget + system tray |
+| Hotkeys | `CTRL+WINDOWS` push-to-talk, `CTRL+WINDOWS+SPACE` auto-stop, interrupt while speaking |
+| Setup | Every-startup dependency + model detection with Yes/No install prompts |
+
+**Privacy:** microphone audio, transcripts, conversations, and the database
+stay local. No telemetry, no analytics, no cloud services. The only network
+endpoint used during normal operation is `http://127.0.0.1:11434` (Ollama).
+
+---
+
+## Hardware profile
+
+The app auto-detects CPU/RAM and applies the `LOW_RESOURCE_CPU` profile:
+
+* sequential model residency — the 4B and 9B models are never kept loaded at
+  the same time (`keep_alive` management + unload before switching);
+* Whisper, Ollama, and Kokoro never run concurrently;
+* conservative worker-thread limits;
+* when available RAM is critically low the router downgrades to the 4B model
+  and the user is warned — nothing is ever terminated automatically.
+
+---
+
+## Install
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+> `requirements.txt` intentionally avoids torch and CUDA packages. `torch` is
+> only needed if you switch Kokoro to its torch backend or use openai-whisper.
+
+### One-time model setup
+
+Run the app once. The **Setup Check** runs on every startup and offers to
+install missing pieces with explicit Yes/No prompts:
+
+1. **Ollama** — download the installer, then run it, then pull the models:
+   ```
+   ollama pull nexuz/qwen3.5-agent:4b
+   ollama pull qwen3.5:9b
+   ```
+   (or answer YES in the app and it will pull them for you with progress).
+2. **Whisper** — weights download once into the huggingface cache on first use.
+3. **Silero VAD** — `silero_vad.onnx` → `%LOCALAPPDATA%\LocalVoiceAgent\models`.
+4. **Kokoro** — `kokoro-v1.0.onnx` + `voices-v1.0.bin` → same folder
+   (`pip install kokoro-onnx` for the engine).
+
+All downloads are one-time and user-confirmed. After that the app works fully
+offline.
+
+### Offline installs
+
+If you already have the wheel/model/installer files, use **Settings → install
+from local files** by placing them in the expected directories — no Internet
+required.
+
+---
+
+## Run
+
+```bat
+.venv\Scripts\python main.py            REM normal launch
+.venv\Scripts\python main.py --background   REM start in the tray
+```
+
+### Hotkeys
+
+| Hotkey | Action |
+|---|---|
+| `CTRL + WINDOWS` | Hold = listen (push-to-talk); release = transcribe & act |
+| `CTRL + WINDOWS + SPACE` | Listen until ~800 ms of silence (auto-stop) |
+| Voice hotkey while speaking | Immediately interrupts TTS and starts listening |
+
+The Win key is swallowed only while it is part of an active hotkey combo, so
+the Start menu does not pop open during voice use.
+
+### States
+
+`IDLE → LISTENING → TRANSCRIBING → THINKING → EXECUTING_TOOL → THINKING →
+SPEAKING → IDLE` — any state can fall to `ERROR` and recover to `IDLE`. The
+floating widget glows a different color per state.
+
+---
+
+## Model routing (4B vs 9B)
+
+`ModelRouter` (mode: `auto` / `4b_only` / `9b_only`, default `auto`):
+
+* routine commands, tool commands, short questions → `nexuz/qwen3.5-agent:4b`
+* complex reasoning, multi-step plans, explicit "think deeply" requests,
+  long input → `qwen3.5:9b`
+
+`LLMResourceManager` enforces sequential residency and RAM-aware fallback.
+
+---
+
+## Project layout
+
+```
+main.py                     entry point
+app/                        application, state machine, events, config, resources
+setup/                      dependency checks + Yes/No installer + model manager
+audio/                      microphone, speaker, capture/VAD orchestration
+stt/                        Whisper engine + model info
+vad/                        Silero VAD + pure speech-activity state machine
+tts/                        Kokoro / Piper engines + TTS manager (interruption)
+ollama/                     HTTP client, agent runtime, model router, LLM resources
+tools/                      registry, permissions, windows, clipboard, browser,
+                            notes, system, shell (disabled by default)
+memory/                     SQLite (per-thread connections, WAL) + memory manager
+ui/                         floating widget, tray, settings, history, wizard
+hotkeys/                    global hotkeys (pynput, Start-menu suppression)
+response/                   speech-friendly response processing
+utils/                      logging (redacted), platform paths, CPU/RAM detection
+tests/                      unit tests — no hardware or network required
+config/defaults.json        LOW_RESOURCE_CPU profile defaults
+build_windows.bat           PyInstaller packaging
+```
+
+Data lives in `%APPDATA%\LocalVoiceAgent` (config, DB, logs) and
+`%LOCALAPPDATA%\LocalVoiceAgent` (models, cache) — nothing next to the exe.
+
+---
+
+## Security
+
+* The LLM can only call explicitly registered tools with schema-validated
+  arguments; it can **never** execute arbitrary Python.
+* The shell tool is **disabled by default** and, when enabled, requires
+  confirmation every time, has a blocklist of destructive commands, a
+  timeout, and captured output.
+* Tool results are never spoken as JSON; the response processor speaks
+  short, conversational confirmations.
+* Logging redacts secrets and never logs audio, transcripts, or clipboard
+  content (debug recordings are opt-in).
+
+---
+
+## Tests
+
+```bat
+.venv\Scripts\pip install pytest requests
+.venv\Scripts\python -m pytest tests -q
+```
+
+The suite covers the state machine, config, SQLite memory (including
+multi-threaded writes), response processing, model routing, LLM resource
+management, VAD state transitions, tool validation/permissions, the agent
+tool loop (mocked Ollama), dependency checks, and hotkey combos — with no
+hardware, network, or model files required.
+
+---
+
+## Packaging
+
+```bat
+build_windows.bat
+```
+
+Produces `dist\LocalVoiceAgent\LocalVoiceAgent.exe` (one-dir). AI models are
+**not** bundled — they live in `%LOCALAPPDATA%\LocalVoiceAgent\models`.

@@ -1,0 +1,171 @@
+"""OllamaClient — thin, isolated wrapper around the local Ollama HTTP API.
+
+Default endpoint http://127.0.0.1:11434. All Ollama-specific knowledge lives
+here; nothing else in the app talks to Ollama directly.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Iterator
+
+import requests
+
+
+class OllamaError(Exception):
+    """Raised for transport or API errors. ``status`` may be None."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class OllamaClient:
+    def __init__(self, host: str = "http://127.0.0.1:11434", timeout: float = 120.0) -> None:
+        self.host = host.rstrip("/")
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers.update({"Content-Type": "application/json"})
+
+    # ------------------------------------------------------------- utilities
+
+    def _url(self, path: str) -> str:
+        return f"{self.host}{path}"
+
+    def _post(self, path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        try:
+            resp = self.session.post(
+                self._url(path), data=json.dumps(payload), timeout=timeout or self.timeout
+            )
+        except requests.RequestException as exc:
+            raise OllamaError(f"Ollama unreachable at {self.host}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise OllamaError(f"Ollama API error ({resp.status_code}): {resp.text[:300]}", resp.status_code)
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise OllamaError("Ollama returned an invalid response") from exc
+
+    # -------------------------------------------------------------- checking
+
+    def ping(self) -> bool:
+        try:
+            resp = self.session.get(self._url("/api/version"), timeout=3.0)
+            return resp.status_code == 200
+        except requests.RequestException:
+            return False
+
+    def list_models(self) -> list[dict[str, Any]]:
+        data = self._post("/api/tags", {})
+        return data.get("models", [])
+
+    def model_installed(self, name: str) -> bool:
+        installed = {m.get("name") for m in self.list_models()}
+        return name in installed or any(m.split(":")[0] == name for m in installed if ":" in m)
+
+    def model_info(self, name: str) -> dict[str, Any]:
+        """Details for a model (size, family, parameters, ...)."""
+        try:
+            return self._post("/api/show", {"model": name})
+        except OllamaError:
+            return {}
+
+    # ----------------------------------------------------------------- chat
+
+    def chat_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        keep_alive: str | int | None = None,
+        options: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream /api/chat responses (newline-delimited JSON, one per line)."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+        if options:
+            payload["options"] = options
+        try:
+            resp = self.session.post(
+                self._url("/api/chat"),
+                data=json.dumps(payload),
+                timeout=timeout or self.timeout,
+                stream=True,
+            )
+        except requests.RequestException as exc:
+            raise OllamaError(f"Ollama unreachable at {self.host}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise OllamaError(
+                f"Ollama chat error ({resp.status_code}): {resp.text[:300]}", resp.status_code
+            )
+        for raw in resp.iter_lines(decode_unicode=True):
+            if not raw:
+                continue
+            line = raw.strip()
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        keep_alive: str | int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Non-streaming chat. Returns the full assistant message dict."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+        if options:
+            payload["options"] = options
+        return self._post("/api/chat", payload)
+
+    # -------------------------------------------------------------- memory
+
+    def unload_model(self, name: str) -> None:
+        """Request Ollama to unload the model after the (empty) call.
+
+        keep_alive=0 is Ollama's documented way to release a model
+        immediately after a request completes.
+        """
+        try:
+            self._post(
+                "/api/chat",
+                {"model": name, "messages": [], "keep_alive": 0},
+                timeout=30.0,
+            )
+        except OllamaError:
+            pass
+
+    def generate_with_keep_alive(self, name: str, keep_alive: str | int) -> None:
+        """Nudge residency: a lightweight /api/generate ping with the desired
+        keep_alive so the model is warm for the next real request."""
+        try:
+            self._post(
+                "/api/generate",
+                {"model": name, "prompt": "", "keep_alive": keep_alive},
+                timeout=30.0,
+            )
+        except OllamaError:
+            pass

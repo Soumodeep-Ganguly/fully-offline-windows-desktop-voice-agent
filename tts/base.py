@@ -1,0 +1,124 @@
+"""Text-to-speech interfaces and the TTS manager.
+
+``TTSManager`` accepts speech-ready sentences, synthesizes them on a worker
+thread, and plays them through the Speaker. ``stop()`` interrupts playback
+immediately (hotkey interruption) and clears the queue.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+from abc import ABC, abstractmethod
+
+import numpy as np
+
+from audio.speaker import Speaker
+
+
+class TTSEngine(ABC):
+    @abstractmethod
+    def is_available(self) -> bool:
+        ...
+
+    @abstractmethod
+    def load(self, voice: str | None = None) -> None:
+        ...
+
+    @abstractmethod
+    def synthesize(self, text: str) -> tuple[np.ndarray, int]:
+        """Return (float32 audio, sample_rate). CPU-friendly, blocking."""
+        ...
+
+    @abstractmethod
+    def unload(self) -> None:
+        ...
+
+    @property
+    @abstractmethod
+    def display_name(self) -> str:
+        ...
+
+
+class TTSManager:
+    def __init__(self, engine: TTSEngine, speaker: Speaker) -> None:
+        self.engine = engine
+        self.speaker = speaker
+        self._queue: queue.Queue = queue.Queue()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.on_state: callable | None = None  # (bool playing)
+
+    # ------------------------------------------------------------ lifecycle
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="tts-manager", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                text = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._stop_event.is_set():
+                break
+            try:
+                if not self.engine.is_available():
+                    self.engine.load()
+                audio, rate = self.engine.synthesize(text)
+                self._notify(True)
+                self.speaker.play(audio, rate)
+                while self.speaker.is_playing() and not self._stop_event.is_set():
+                    import time
+
+                    time.sleep(0.05)
+            except Exception:
+                pass
+            finally:
+                self._notify(False)
+
+    def _notify(self, playing: bool) -> None:
+        if self.on_state:
+            try:
+                self.on_state(playing)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ API
+
+    def speak(self, sentence: str) -> None:
+        """Queue a speech-ready sentence."""
+        if not sentence.strip():
+            return
+        self.start()
+        self._queue.put(sentence)
+
+    def is_speaking(self) -> bool:
+        return self.speaker.is_playing()
+
+    def stop(self) -> None:
+        """Interrupt immediately: stop audio, clear queue."""
+        self._stop_event.set()
+        self.speaker.stop()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._notify(False)
+
+    def restart(self) -> None:
+        self._stop_event.clear()
+        self.start()
+
+    def shutdown(self) -> None:
+        self.stop()
+        try:
+            self.engine.unload()
+        except Exception:
+            pass
