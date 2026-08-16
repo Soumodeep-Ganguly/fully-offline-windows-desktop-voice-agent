@@ -134,6 +134,13 @@ class VoiceAgentApplication(QApplication):
                                                 self.settings.get("performance.resource_poll_interval_s", 5))
 
         self.processor = ResponseProcessor()
+
+        # Bridges must exist before tools are built — ToolRegistry binds
+        # tool_context.confirm to confirm_bridge.confirm.
+        self.confirm_bridge = _ConfirmationBridge(self)
+        self.fail_bridge = _FailBridge(self)
+        self.ui_bridge = _UiBridge(self)
+
         self._build_tools()
         self._build_agent()
 
@@ -148,10 +155,6 @@ class VoiceAgentApplication(QApplication):
         self.widget = None
         self._voice_enabled = True
         self._pipeline_thread: threading.Thread | None = None
-
-        self.confirm_bridge = _ConfirmationBridge(self)
-        self.fail_bridge = _FailBridge(self)
-        self.ui_bridge = _UiBridge(self)
 
         self.dependency_manager = DependencyManager(
             settings=self.settings, client=self.client, memory=self.memory,
@@ -271,8 +274,8 @@ class VoiceAgentApplication(QApplication):
             if choice == 0:
                 # Skipped by user — disable voice mode with an explanation.
                 self._voice_enabled = False
-                self.tray.show_message("Setup skipped",
-                                       "Some features are unavailable until dependencies are installed.")
+                self._notify("Setup skipped",
+                             "Some features are unavailable until dependencies are installed.")
                 return
         resolved = self.dependency_manager.resolve(statuses)
         if not resolved:
@@ -401,6 +404,15 @@ class VoiceAgentApplication(QApplication):
         self.db.close_all()
         self.quit()
 
+    def _notify(self, title: str, message: str) -> None:
+        """Show a tray balloon when the tray exists; otherwise log. The tray
+        is created after the setup phase, so setup/wizard code paths (e.g.
+        the STT/TTS tests) must not assume it exists yet."""
+        if self.tray is not None:
+            self.tray.show_message(title, message)
+        else:
+            log.info("%s: %s", title, message)
+
     def _on_warning_from_worker(self, title: str, message: str) -> None:
         self.ui_bridge.warning.emit(title, message)
 
@@ -418,7 +430,10 @@ class VoiceAgentApplication(QApplication):
 
     def _on_ptt_release(self) -> None:
         if self.audio_manager and self.state.is_in(LISTENING):
-            self.audio_manager.stop_listening()
+            # In auto-stop mode the VAD owns the ending — releasing the
+            # keys must not cut the user off mid-sentence.
+            if self.audio_manager.mode != "auto_stop":
+                self.audio_manager.stop_listening()
 
     def _on_auto_stop(self) -> None:
         if not self._voice_enabled:
@@ -435,6 +450,12 @@ class VoiceAgentApplication(QApplication):
         if self.audio_manager is None:
             self._build_audio()
         try:
+            if self.state.is_in(LISTENING):
+                # CTRL+WIN+SPACE fires the PTT press (CTRL+WIN) first and
+                # the auto-stop trigger (SPACE) second — upgrade the running
+                # session instead of erroring on a duplicate transition.
+                self.audio_manager.ensure_mode(mode)
+                return
             self.state.transition(LISTENING)
             self.audio_manager.start_listening(mode)
         except Exception:  # noqa: BLE001
@@ -529,18 +550,18 @@ class VoiceAgentApplication(QApplication):
             if self.stt is None:
                 self._build_audio()
             self.stt.load()
-            self.tray.show_message("STT", "Whisper model loaded successfully.")
+            self._notify("STT", "Whisper model loaded successfully.")
         except Exception as exc:  # noqa: BLE001
-            self.tray.show_message("STT", f"STT failed: {exc}")
+            self._notify("STT", f"STT failed: {exc}")
 
     def _test_tts(self) -> None:
         try:
             if self.tts_manager is None:
                 self._build_audio()
             self.tts_manager.speak("Hello! LocalVoiceAgent is ready.")
-            self.tray.show_message("TTS", "Speaking test sentence.")
+            self._notify("TTS", "Speaking test sentence.")
         except Exception as exc:  # noqa: BLE001
-            self.tray.show_message("TTS", f"TTS failed: {exc}")
+            self._notify("TTS", f"TTS failed: {exc}")
 
     # ------------------------------------------------------------- dialogs
 

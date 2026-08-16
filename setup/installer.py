@@ -73,6 +73,10 @@ def download_file(url: str, dest: Path, progress: ProgressCB = None,
                     written += len(chunk)
                     if total:
                         progress(min(100.0, written / total * 100), "Downloading...")
+                    else:
+                        # No content-length: report bytes so the dialog still
+                        # shows visible activity while the file grows.
+                        progress(0.0, f"Downloading... {written / (1024 * 1024):.1f} MB")
         tmp.replace(dest)
         progress(100.0, "Done")
     except requests.RequestException as exc:

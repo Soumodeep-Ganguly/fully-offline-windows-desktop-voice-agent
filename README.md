@@ -11,18 +11,18 @@ ever leaves your computer.
 
 ## What it does
 
-| Capability | Implementation |
-|---|---|
-| Speech-to-text | **Whisper** via `faster-whisper` (CTranslate2, int8 CPU — far lighter than torch) |
-| Voice activity detection | **Silero VAD** (ONNX Runtime), ~800 ms silence = speech end |
-| Text-to-speech | **Kokoro** (ONNX, CPU) — Piper as an optional fallback |
-| Agent LLM | **Ollama** — `nexuz/qwen3.5-agent:4b` by default |
-| Deep reasoning model | **Ollama** — `qwen3.5:9b`, routed only when needed |
-| Tool calling | Registered tools only — open/close apps, clipboard, notes, memory, time, system info |
-| Memory | **SQLite** (conversations, messages, memories, notes, install history) |
-| UI | PySide6 floating always-on-top widget + system tray |
-| Hotkeys | `CTRL+WINDOWS` push-to-talk, `CTRL+WINDOWS+SPACE` auto-stop, interrupt while speaking |
-| Setup | Every-startup dependency + model detection with Yes/No install prompts |
+| Capability               | Implementation                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------- |
+| Speech-to-text           | **Whisper** via `faster-whisper` (CTranslate2, int8 CPU — far lighter than torch)     |
+| Voice activity detection | **Silero VAD** (ONNX Runtime), ~800 ms silence = speech end                           |
+| Text-to-speech           | **Kokoro** (ONNX, CPU) — Piper as an optional fallback                                |
+| Agent LLM                | **Ollama** — `nexuz/qwen3.5-agent:4b` by default                                      |
+| Deep reasoning model     | **Ollama** — `qwen3.5:9b`, routed only when needed                                    |
+| Tool calling             | Registered tools only — open/close apps, clipboard, notes, memory, time, system info  |
+| Memory                   | **SQLite** (conversations, messages, memories, notes, install history)                |
+| UI                       | PySide6 floating always-on-top widget + system tray                                   |
+| Hotkeys                  | `CTRL+WINDOWS` push-to-talk, `CTRL+WINDOWS+SPACE` auto-stop, interrupt while speaking |
+| Setup                    | Every-startup dependency + model detection with Yes/No install prompts                |
 
 **Privacy:** microphone audio, transcripts, conversations, and the database
 stay local. No telemetry, no analytics, no cloud services. The only network
@@ -34,11 +34,11 @@ endpoint used during normal operation is `http://127.0.0.1:11434` (Ollama).
 
 The app auto-detects CPU/RAM and applies the `LOW_RESOURCE_CPU` profile:
 
-* sequential model residency — the 4B and 9B models are never kept loaded at
+- sequential model residency — the 4B and 9B models are never kept loaded at
   the same time (`keep_alive` management + unload before switching);
-* Whisper, Ollama, and Kokoro never run concurrently;
-* conservative worker-thread limits;
-* when available RAM is critically low the router downgrades to the 4B model
+- Whisper, Ollama, and Kokoro never run concurrently;
+- conservative worker-thread limits;
+- when available RAM is critically low the router downgrades to the 4B model
   and the user is warned — nothing is ever terminated automatically.
 
 ---
@@ -90,11 +90,11 @@ required.
 
 ### Hotkeys
 
-| Hotkey | Action |
-|---|---|
-| `CTRL + WINDOWS` | Hold = listen (push-to-talk); release = transcribe & act |
-| `CTRL + WINDOWS + SPACE` | Listen until ~800 ms of silence (auto-stop) |
-| Voice hotkey while speaking | Immediately interrupts TTS and starts listening |
+| Hotkey                      | Action                                                   |
+| --------------------------- | -------------------------------------------------------- |
+| `CTRL + WINDOWS`            | Hold = listen (push-to-talk); release = transcribe & act |
+| `CTRL + WINDOWS + SPACE`    | Listen until ~800 ms of silence (auto-stop)              |
+| Voice hotkey while speaking | Immediately interrupts TTS and starts listening          |
 
 The Win key is swallowed only while it is part of an active hotkey combo, so
 the Start menu does not pop open during voice use.
@@ -111,8 +111,8 @@ floating widget glows a different color per state.
 
 `ModelRouter` (mode: `auto` / `4b_only` / `9b_only`, default `auto`):
 
-* routine commands, tool commands, short questions → `nexuz/qwen3.5-agent:4b`
-* complex reasoning, multi-step plans, explicit "think deeply" requests,
+- routine commands, tool commands, short questions → `nexuz/qwen3.5-agent:4b`
+- complex reasoning, multi-step plans, explicit "think deeply" requests,
   long input → `qwen3.5:9b`
 
 `LLMResourceManager` enforces sequential residency and RAM-aware fallback.
@@ -149,14 +149,14 @@ Data lives in `%APPDATA%\LocalVoiceAgent` (config, DB, logs) and
 
 ## Security
 
-* The LLM can only call explicitly registered tools with schema-validated
+- The LLM can only call explicitly registered tools with schema-validated
   arguments; it can **never** execute arbitrary Python.
-* The shell tool is **disabled by default** and, when enabled, requires
+- The shell tool is **disabled by default** and, when enabled, requires
   confirmation every time, has a blocklist of destructive commands, a
   timeout, and captured output.
-* Tool results are never spoken as JSON; the response processor speaks
+- Tool results are never spoken as JSON; the response processor speaks
   short, conversational confirmations.
-* Logging redacts secrets and never logs audio, transcripts, or clipboard
+- Logging redacts secrets and never logs audio, transcripts, or clipboard
   content (debug recordings are opt-in).
 
 ---

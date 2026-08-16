@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QProgressBar,
+    QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from setup.dependency_checks import DependencyStatus
@@ -110,16 +110,25 @@ class YesNoDialog(QDialog):
 
 
 class ProgressDialog(QDialog):
-    """Modal progress shown while installing a dependency / pulling a model."""
+    """Modal progress shown while installing a dependency / pulling a model.
+
+    The bar runs in indeterminate (animated) mode until a real percentage
+    arrives, so long downloads always show visible activity instead of
+    looking stuck.
+    """
 
     def __init__(self, title: str, worker: callable, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.resize(420, 120)
+        self.resize(460, 140)
         layout = QVBoxLayout(self)
         self.label = QLabel("Working...")
         layout.addWidget(self.label)
+        # Range 0..0 = busy indicator: animates until a real percent arrives.
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)
+        layout.addWidget(self.bar)
         self.worker = worker
         self._thread = _ProgressThread(worker)
         self._thread.progress.connect(self._on_progress)
@@ -127,7 +136,14 @@ class ProgressDialog(QDialog):
         self._thread.finished.connect(self.accept)
 
     def _on_progress(self, percent: float, message: str) -> None:
-        self.label.setText(f"{message} ({percent:.0f}%)")
+        self.label.setText(f"{message} ({percent:.0f}%)" if percent else message)
+        if percent and percent > 0:
+            # Real progress known — switch to a determinate bar.
+            self.bar.setRange(0, 100)
+            self.bar.setValue(int(percent))
+        else:
+            # Percentage unknown (e.g. no content-length) — keep animating.
+            self.bar.setRange(0, 0)
 
     def _on_error(self, message: str) -> None:
         self.label.setText(f"<span style='color:#ef4444'>Failed: {message}</span>")

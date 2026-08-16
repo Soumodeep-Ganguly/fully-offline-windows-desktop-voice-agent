@@ -60,8 +60,21 @@ class OllamaClient:
         return data.get("models", [])
 
     def model_installed(self, name: str) -> bool:
+        """True when the model is present. Tolerant of tag differences so the
+        setup screen detects models the user pulled with a different tag:
+        requesting "qwen3.5" matches "qwen3.5:9b", and an install listed as
+        "qwen3.5:latest" satisfies a "qwen3.5:9b" request."""
         installed = {m.get("name") for m in self.list_models()}
-        return name in installed or any(m.split(":")[0] == name for m in installed if ":" in m)
+        if name in installed:
+            return True
+        req_base, _, req_tag = name.partition(":")
+        for m in installed:
+            base, _, tag = m.partition(":")
+            if base != req_base:
+                continue
+            if not req_tag or tag == req_tag or tag == "latest":
+                return True
+        return False
 
     def model_info(self, name: str) -> dict[str, Any]:
         """Details for a model (size, family, parameters, ...)."""

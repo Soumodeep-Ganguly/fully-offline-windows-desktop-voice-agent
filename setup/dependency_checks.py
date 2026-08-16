@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ollama.client import OllamaError
+
 # Categories
 CORE = "core"
 AI_CORE = "ai_core"
@@ -146,18 +148,25 @@ def check_ollama(host: str = "http://127.0.0.1:11434") -> DependencyStatus:
 
 
 def check_ollama_model(client, model_name: str, required: bool = True) -> DependencyStatus:
+    """Check a model is present. When Ollama itself is unreachable the model
+    is reported as *unknown* rather than "not installed" — a user who pulled
+    it earlier should not be told it is missing just because Ollama is down."""
     present = False
     version = ""
+    message = "Model not installed"
     try:
         present = client.model_installed(model_name)
         info = client.model_info(model_name) if present else {}
         size_gb = info.get("size", 0) / (1024**3) if info else 0
         version = f"{size_gb:.1f} GB" if size_gb else ""
+        message = "Installed" if present else "Model not installed"
+    except OllamaError:
+        message = "Ollama not reachable — model presence unknown"
     except Exception:
         present = False
     return DependencyStatus(
         name=model_name, category=AI_CORE, present=present, version=version,
-        message="Installed" if present else "Model not installed",
+        message=message,
         installable=True,
         internet_required=True,
         optional=not required,

@@ -11,6 +11,8 @@ fully offline.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from stt.base import STTEngine
@@ -25,11 +27,15 @@ _HEAVY_WARNING = {
 
 class WhisperEngine(STTEngine):
     def __init__(self, model: str = "small", language: str = "en",
-                 cpu_threads: int = 0, compute_type: str = "int8") -> None:
+                 cpu_threads: int = 0, compute_type: str = "int8",
+                 local_files_only: bool = False) -> None:
         self.model_name = model if model in SUPPORTED_MODELS else "small"
         self.language = language or None
         self.cpu_threads = cpu_threads
         self.compute_type = compute_type
+        # True when the setup flow pre-downloaded the weights — load from the
+        # HF cache without touching the network again.
+        self.local_files_only = local_files_only
         self._model = None
 
     def is_available(self) -> bool:
@@ -47,6 +53,9 @@ class WhisperEngine(STTEngine):
                 "faster-whisper is not installed. Use the Setup dialog to "
                 "install the STT dependency (requires Internet once)."
             )
+        # Quiet the HF symlink warning on Windows — it is harmless and only
+        # confuses users during the one-time download.
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         from faster_whisper import WhisperModel  # type: ignore
 
         threads = self.cpu_threads or 0
@@ -55,6 +64,7 @@ class WhisperEngine(STTEngine):
             device="cpu",
             compute_type=self.compute_type,
             cpu_threads=threads if threads > 0 else None,
+            local_files_only=self.local_files_only,
         )
 
     def transcribe(self, audio: np.ndarray, sample_rate: int) -> str:

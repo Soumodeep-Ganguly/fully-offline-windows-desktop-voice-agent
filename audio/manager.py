@@ -61,7 +61,32 @@ class AudioManager:
         with self._buffer_lock:
             self._buffer = []
         self._started_at = time.monotonic()
+        self._setup_detector()
+        self._active.set()
+        self._worker = threading.Thread(target=self._capture_loop, name="audio-manager", daemon=True)
+        self._worker.start()
 
+    def ensure_mode(self, mode: str) -> None:
+        """Upgrade the running capture session to another mode without
+        restarting the microphone.
+
+        CTRL+WIN+SPACE fires the push-to-talk press (CTRL+WIN) before the
+        auto-stop trigger (SPACE), so when auto-stop arrives the mic is
+        already capturing — switch the session instead of ignoring it.
+        """
+        if not self._active.is_set():
+            self.start_listening(mode)
+            return
+        self._mode = mode
+        if mode == "auto_stop" and self._detector is None:
+            self._setup_detector()
+
+    @property
+    def mode(self) -> str | None:
+        return self._mode
+
+    def _setup_detector(self) -> None:
+        self._detector = None
         if self.vad is not None and self.vad.is_available():
             try:
                 self.vad.load()
@@ -80,12 +105,6 @@ class AudioManager:
                 )
             except Exception:
                 self._detector = None
-        else:
-            self._detector = None
-
-        self._active.set()
-        self._worker = threading.Thread(target=self._capture_loop, name="audio-manager", daemon=True)
-        self._worker.start()
 
     def stop_listening(self) -> None:
         """End capture (push-to-talk release). Finalizes the utterance."""
@@ -118,8 +137,10 @@ class AudioManager:
 
         try:
             while self._active.is_set() and not self._stop_requested:
-                # Max duration guard for push-to-talk as well.
-                if self._mode == "push_to_talk" and self.settings is not None:
+                # Max-duration safety net for both modes (also covers
+                # auto-stop when the VAD is unavailable or no speech ever
+                # starts).
+                if self.settings is not None:
                     max_dur = float(self.settings.get("voice_input.maximum_recording_duration", 60))
                     if time.monotonic() - self._started_at >= max_dur:
                         break
@@ -128,11 +149,10 @@ class AudioManager:
             self.microphone.stop()
             self._active.clear()
             self._notify_speech(False)
-            if not self._stop_requested or self._mode == "auto_stop":
-                # auto_stop: the VAD already ended the utterance via
-                # _auto_stop_utterance; push_to_talk: finalize here.
-                if self._mode == "push_to_talk":
-                    self._finalize()
+            # Finalize whatever was captured on every exit path (release,
+            # max duration, VAD end). Safe to run even when the VAD already
+            # finalized — an empty buffer is a no-op.
+            self._finalize()
 
     def _on_frame(self, frame: np.ndarray) -> None:
         if not self._active.is_set():
@@ -147,11 +167,11 @@ class AudioManager:
                 pass
 
     def _auto_stop_utterance(self) -> None:
-        # VAD detected speech end — stop capture and finalize.
+        # VAD detected speech end — let the capture loop wind down; the
+        # finally block stops the microphone and finalizes the utterance.
+        # (Calling microphone.stop() from the VAD callback thread could
+        # deadlock the sounddevice audio thread.)
         self._stop_requested = True
-        self.microphone.stop()
-        self._active.clear()
-        self._finalize()
 
     def _finalize(self) -> None:
         with self._buffer_lock:

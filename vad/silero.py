@@ -7,6 +7,8 @@ with user consent — never silently). The detector state machine is in
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from vad.base import VADEngine
@@ -21,7 +23,9 @@ _MODEL_URL = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/d
 
 class SileroVAD(VADEngine):
     def __init__(self, model_path=None) -> None:
-        self.model_path = model_path
+        # Normalize to a Path — callers may pass a str (default_model_path
+        # used to return one), and is_available() calls .exists() on it.
+        self.model_path = Path(model_path) if model_path is not None else None
         self._session = None
         self._state: np.ndarray | None = None
         self._context: list = [0] * 64
@@ -77,5 +81,5 @@ class SileroVAD(VADEngine):
         self._reset_state()
 
 
-def default_model_path(models_dir) -> str:
-    return str(models_dir / _DEFAULT_MODEL_NAME)
+def default_model_path(models_dir) -> Path:
+    return models_dir / _DEFAULT_MODEL_NAME

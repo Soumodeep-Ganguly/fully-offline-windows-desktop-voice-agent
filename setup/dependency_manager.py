@@ -216,13 +216,45 @@ class DependencyManager:
         progress(10.0, "Downloading Whisper weights (needs Internet once)...")
         from stt.whisper_engine import WhisperEngine
 
-        engine = WhisperEngine(
-            model=self.settings.whisper_model if self.settings else "small",
-            cpu_threads=2,
-        )
+        model = self.settings.whisper_model if self.settings else "small"
+        # Pre-download with real progress (huggingface_hub streams the files
+        # itself and never reports back, which made this step look stuck).
+        self._download_whisper_model(model, progress)
+        engine = WhisperEngine(model=model, cpu_threads=2, local_files_only=True)
         engine.load()
         engine.unload()
         progress(100.0, "Whisper weights cached")
+
+    def _download_whisper_model(self, model: str, progress) -> None:
+        """Download the faster-whisper snapshot to the HF cache with a tqdm
+        hook so the progress dialog shows percentage movement."""
+        import os
+
+        # Quiet the symlink warning that confuses users on Windows.
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        try:
+            from huggingface_hub import snapshot_download
+            from tqdm import tqdm
+        except Exception as exc:  # noqa: BLE001
+            raise InstallError(
+                f"Could not reach the model download service: {exc}"
+            ) from exc
+
+        repo = f"Systran/faster-whisper-{model}"
+        label = f"Downloading {model} Whisper model"
+
+        class _ProgressTqdm(tqdm):  # type: ignore[misc]
+            def update(self, n=1):
+                super().update(n)
+                if self.total:
+                    progress(min(100.0, self.n / self.total * 100), label)
+                else:
+                    progress(0.0, label)
+
+        try:
+            snapshot_download(repo_id=repo, tqdm_class=_ProgressTqdm)
+        except Exception as exc:  # noqa: BLE001
+            raise InstallError(f"Whisper model download failed: {exc}") from exc
 
     # -------------------------------------------------------------- resolve
 

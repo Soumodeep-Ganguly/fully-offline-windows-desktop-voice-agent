@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 
 
@@ -35,6 +36,15 @@ def main() -> int:
     from app.application import VoiceAgentApplication
 
     app = VoiceAgentApplication(sys.argv, background=args.background)
+
+    # Ctrl+C must quit cleanly. Without this, SIGINT raises KeyboardInterrupt
+    # inside whatever Qt slot is running (e.g. the widget's 50 ms animation
+    # timer); PySide6 swallows the exception and keeps the event loop alive,
+    # so the app appears stuck and every repeated press spams a traceback.
+    def _quit_on_sigint(*_args) -> None:
+        app._exit()
+
+    signal.signal(signal.SIGINT, _quit_on_sigint)
     return app.exec()
 
 
