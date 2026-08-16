@@ -14,6 +14,9 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 from audio.speaker import Speaker
+from utils.logging import get_logger
+
+log = get_logger("tts")
 
 
 class TTSEngine(ABC):
@@ -77,8 +80,8 @@ class TTSManager:
                     import time
 
                     time.sleep(0.05)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - never kill the TTS thread
+                log.error("TTS failed for %r: %s", text[:80], exc)
             finally:
                 self._notify(False)
 

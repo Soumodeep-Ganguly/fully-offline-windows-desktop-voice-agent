@@ -494,6 +494,7 @@ class VoiceAgentApplication(QApplication):
             self.stt.load()
             transcript = self.stt.transcribe(audio, sample_rate)
             self.bus.publish(TOPIC_TRANSCRIPT, {"final": True, "text": transcript})
+            log.info("[USER] %s", transcript)
             if not transcript.strip():
                 self._set_state(IDLE)
                 return
@@ -503,6 +504,7 @@ class VoiceAgentApplication(QApplication):
             def on_sentence(sentence: str) -> None:
                 if self.tts_manager is not None and self.state.is_in(THINKING, SPEAKING):
                     self._set_state(SPEAKING)
+                    log.info("[KOKORO SPEAKING] %s", sentence)
                     self.tts_manager.speak(sentence)
 
             final = self.agent.run(transcript, on_sentence=on_sentence)

@@ -223,10 +223,19 @@ def check_silero_model(models_dir: Path) -> DependencyStatus:
 def check_kokoro(models_dir: Path) -> DependencyStatus:
     onnx = (models_dir / "kokoro-v1.0.onnx").exists()
     voices = (models_dir / "voices-v1.0.bin").exists()
-    present = onnx and voices
+    # The engine needs a backend package too — model files alone are not
+    # enough (KokoroEngine falls back silently without one).
+    backend = _module_present("kokoro_onnx") or _module_present("kokoro")
+    present = onnx and voices and backend
+    if present:
+        message = "OK"
+    elif onnx and voices:
+        message = "TTS backend (kokoro-onnx) not installed"
+    else:
+        message = "TTS model files missing"
     return DependencyStatus(
         name="Kokoro TTS", category=VOICE_OUTPUT, present=present,
-        message="OK" if present else "TTS model files missing",
+        message=message,
         installable=True,
         internet_required=True,
     )

@@ -90,3 +90,18 @@ def test_check_whisper_model_ignores_incomplete_download(tmp_path):
     (tmp_path / "whisper-small").mkdir()
     status = checks.check_whisper_model(models_dir=tmp_path, model="small")
     assert status.present is False
+
+
+def test_check_kokoro_requires_backend_package(tmp_path, monkeypatch):
+    # Model files alone are not enough — the TTS backend must be installed
+    # or KokoroEngine fails silently at runtime.
+    (tmp_path / "kokoro-v1.0.onnx").write_bytes(b"x")
+    (tmp_path / "voices-v1.0.bin").write_bytes(b"x")
+
+    monkeypatch.setattr(checks, "_module_present", lambda m: m == "onnxruntime")
+    status = checks.check_kokoro(tmp_path)
+    assert status.present is False
+    assert "backend" in status.message.lower()
+
+    monkeypatch.setattr(checks, "_module_present", lambda m: m in ("kokoro_onnx", "onnxruntime"))
+    assert checks.check_kokoro(tmp_path).present is True

@@ -17,6 +17,9 @@ from ollama.model_router import ModelRouter
 from ollama.resource_manager import LLMResourceManager
 from response.processor import ResponseProcessor
 from tools.registry import ToolRegistry, ToolResult
+from utils.logging import get_logger
+
+log = get_logger("agent")
 
 _MAX_TOOL_ITERATIONS = 5
 _SENTENCE_END = re.compile(r".*?[.!?…](?=\s|$)")
@@ -89,6 +92,7 @@ class AgentRuntime:
         model = self.router.route(transcript, tool_names)
         model = self.resources.choose_model(model)
         self._status(f"routing to {model}")
+        log.info("[MODEL THINKING] %s", model)
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.build_system_prompt()},
@@ -143,6 +147,9 @@ class AgentRuntime:
 
             # Execute tools, append results, loop.
             self._status("executing tools")
+            log.info("[CALLING TOOLS] %s", ", ".join(
+                c.get("function", {}).get("name", "?") for c in tool_calls
+            ))
             for call in tool_calls:
                 fn = call.get("function", {})
                 name = fn.get("name", "")
@@ -169,6 +176,7 @@ class AgentRuntime:
             final_text = self._brief_from_last_result(
                 had_thinking=bool(collected_thinking.strip())
             )
+        log.info("[MODEL RESPONSE] %s", final_text)
         if on_sentence:
             # Flush only the buffered tail — complete sentences were already
             # streamed during generation (avoids re-speaking them).

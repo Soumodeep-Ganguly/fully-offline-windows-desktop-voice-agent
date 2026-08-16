@@ -19,7 +19,10 @@ from typing import Any, Callable
 
 from setup import dependency_checks as checks
 from setup.dependency_checks import DependencyStatus
-from setup.installer import InstallError, pip_install, start_ollama, download_ollama_installer
+from setup.installer import (
+    InstallError, package_installed, pip_install, start_ollama,
+    download_ollama_installer,
+)
 from setup.model_manager import ModelManager
 
 # pip package name -> (import module, category)
@@ -158,7 +161,8 @@ class DependencyManager:
                 approx_size_mb=460, optional=status.optional,
                 install=self._install_kokoro,
                 verify=lambda: (self.models_dir / "kokoro-v1.0.onnx").exists()
-                and (self.models_dir / "voices-v1.0.bin").exists(),
+                and (self.models_dir / "voices-v1.0.bin").exists()
+                and package_installed("kokoro_onnx"),
             )
         if name.startswith("Whisper model"):
             model = name.removeprefix("Whisper model (").removesuffix(")")
@@ -207,9 +211,11 @@ class DependencyManager:
     def _install_kokoro(self, progress) -> None:
         if not self.model_manager:
             raise InstallError("models directory unavailable")
-        progress(5.0, "Downloading Kokoro model (330 MB)...")
+        progress(5.0, "Installing Kokoro TTS engine (kokoro-onnx)...")
+        pip_install(["kokoro-onnx"], progress)
+        progress(40.0, "Downloading Kokoro model (330 MB)...")
         self.model_manager.install_local_model("kokoro-v1.0.onnx", progress)
-        progress(60.0, "Downloading Kokoro voices (130 MB)...")
+        progress(70.0, "Downloading Kokoro voices (130 MB)...")
         self.model_manager.install_local_model("voices-v1.0.bin", progress)
 
     def _whisper_ready(self, model: str) -> bool:

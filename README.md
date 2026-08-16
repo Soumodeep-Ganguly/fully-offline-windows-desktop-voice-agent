@@ -183,8 +183,11 @@ Data lives in `%APPDATA%\LocalVoiceAgent` (config, DB, logs) and
   timeout, and captured output.
 - Tool results are never spoken as JSON; the response processor speaks
   short, conversational confirmations.
-- Logging redacts secrets and never logs audio, transcripts, or clipboard
-  content (debug recordings are opt-in).
+- Logging redacts secrets and never logs audio or clipboard content. The
+  local log file records pipeline stages for debugging — your request
+  (`[USER]`), model reply (`[MODEL RESPONSE]`), tool calls and TTS — and
+  `--show-logs` streams them to the terminal. Debug audio recordings stay
+  opt-in.
 
 ---
 
