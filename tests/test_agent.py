@@ -115,3 +115,37 @@ def test_empty_final_response_returns_brief():
     agent = make_agent(script)
     result = agent.run("hello")
     assert result == "Done."
+
+
+def test_thinking_only_reply_is_not_silent_done():
+    # A reasoning model that streams only ``thinking`` (no content) must not
+    # fall back to a silent "Done." — and its reasoning must never be spoken.
+    script = [[
+        {"message": {"content": "", "thinking": "The user asked for help. "
+                                                     "I should call a tool but no "
+                                                     "tool is needed. "}},
+        {"message": {"content": "", "thinking": "Still reasoning... "}},
+        {"message": {"content": ""}},
+    ]]
+    agent = make_agent(script)
+    sentences = []
+    result = agent.run("help me", on_sentence=sentences.append)
+    assert result != "Done."
+    assert "reply" in result.lower()
+    # Reasoning is tracked internally but never spoken or returned.
+    assert sentences == []
+    assert "tool is needed" not in result
+
+
+def test_mixed_thinking_and_content_speaks_content_only():
+    script = [[
+        {"message": {"content": "", "thinking": "internal reasoning here "}},
+        {"message": {"content": "Sure. ", "thinking": "more reasoning "}},
+        {"message": {"content": "I'll do that."}},
+    ]]
+    agent = make_agent(script)
+    sentences = []
+    result = agent.run("do the thing", on_sentence=sentences.append)
+    assert result == "Sure. I'll do that."
+    assert sentences == ["Sure.", "I'll do that."]
+    assert "reasoning" not in result

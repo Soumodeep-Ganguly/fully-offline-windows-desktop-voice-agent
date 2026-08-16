@@ -110,6 +110,7 @@ class AgentRuntime:
         for _ in range(_MAX_TOOL_ITERATIONS):
             self.resources.prepare(model)
             collected_text = ""
+            collected_thinking = ""
             tool_calls: list[dict[str, Any]] = []
             for chunk in self.client.chat_stream(
                 model, messages, tools=self.registry.schemas(),
@@ -122,6 +123,13 @@ class AgentRuntime:
                     if on_chunk:
                         on_chunk(delta)
                     self._buffer_sentences(delta, on_sentence)
+                # Reasoning models stream internal chain-of-thought in
+                # ``thinking``. It is never spoken or exposed to the user,
+                # but we track it so a thought-only reply is not reported
+                # as a silent "Done.".
+                thinking = msg.get("thinking") or ""
+                if thinking and len(collected_thinking) < 8192:
+                    collected_thinking += thinking
                 tool_calls.extend(msg.get("tool_calls") or [])
 
             messages.append(
@@ -158,7 +166,9 @@ class AgentRuntime:
 
         final_text = final_text.strip()
         if not final_text:
-            final_text = self._brief_from_last_result()
+            final_text = self._brief_from_last_result(
+                had_thinking=bool(collected_thinking.strip())
+            )
         if on_sentence:
             # Flush only the buffered tail — complete sentences were already
             # streamed during generation (avoids re-speaking them).
@@ -188,7 +198,14 @@ class AgentRuntime:
                 on_sentence(sentence)
             self._pending = self._pending[match.end():]
 
-    def _brief_from_last_result(self) -> str:
+    def _brief_from_last_result(self, had_thinking: bool = False) -> str:
+        """Spoken fallback when the model produced no ``content`` at all.
+
+        ``had_thinking`` distinguishes a model that reasoned but never
+        formed a spoken reply (say so honestly) from one that produced
+        nothing whatsoever ("Done.")."""
+        if had_thinking:
+            return "I couldn't put a reply into words. Could you try asking again?"
         return "Done."
 
     def _status(self, status: str) -> None:
