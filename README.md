@@ -86,9 +86,13 @@ required.
 ## Run
 
 ```bat
-.venv\Scripts\python main.py            REM normal launch
+.venv\Scripts\python main.py            REM normal launch (quiet terminal)
 .venv\Scripts\python main.py --background   REM start in the tray
+.venv\Scripts\python main.py --show-logs    REM stream live logs to the terminal
 ```
+
+Logs always go to `%APPDATA%\LocalVoiceAgent\logs\localvoiceagent.log`;
+`--show-logs` also streams them to the terminal for testing/fixing.
 
 ### Hotkeys
 
@@ -103,9 +107,30 @@ the Start menu does not pop open during voice use.
 
 ### States
 
-`IDLE → LISTENING → TRANSCRIBING → THINKING → EXECUTING_TOOL → THINKING →
-SPEAKING → IDLE` — any state can fall to `ERROR` and recover to `IDLE`. The
-floating widget glows a different color per state.
+The floating widget is a small glowing circle whose color shows what the
+assistant is doing right now:
+
+| Color | State | Meaning |
+| ----- | ----- | ------- |
+| 🩶 Slate grey | `IDLE` | Waiting — nothing happening |
+| 🔵 Blue | `LISTENING` | Microphone recording (hold `CTRL+WIN`, or auto-stop mode) |
+| 🟡 Yellow | `TRANSCRIBING` | Converting your speech to text (Whisper) |
+| 🟣 Purple | `THINKING` | The local LLM is working out the reply (spinning arc) |
+| 🟠 Orange | `EXECUTING_TOOL` | Running a tool — opening an app, clipboard, notes, etc. |
+| 🟢 Green | `SPEAKING` | Kokoro is speaking the reply aloud |
+| 🔴 Red | `ERROR` | Something failed; recovers to grey automatically |
+
+Typical voice cycle: `IDLE → LISTENING → TRANSCRIBING → THINKING →
+[EXECUTING_TOOL → THINKING] → SPEAKING → IDLE`.
+
+What you'll usually see: **grey** while idle, **blue** while you hold the
+keys and speak, a quick **yellow** flash while your words are transcribed,
+then **purple** while the model thinks — on a CPU-only machine this is the
+long stretch (it can last tens of seconds, since the LLM does all its work
+locally). If a command needs a tool (e.g. "open notepad"), the circle
+briefly turns **orange** between purple phases. When the reply is ready it
+turns **green** while it's spoken, then back to **grey**. Any state can fall
+to **red** (`ERROR`) and recover to grey.
 
 ---
 

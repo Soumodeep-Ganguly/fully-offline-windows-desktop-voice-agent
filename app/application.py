@@ -101,14 +101,15 @@ class _ConfirmationBridge(QObject):
 
 
 class VoiceAgentApplication(QApplication):
-    def __init__(self, argv, background: bool = False) -> None:
+    def __init__(self, argv, background: bool = False, show_logs: bool = False) -> None:
         super().__init__(argv)
         self.setApplicationName("LocalVoiceAgent")
         self.background = background
+        self.show_logs = show_logs
         self._shutting_down = False
 
         self.dirs = ensure_directories()
-        setup_logging(self.dirs["logs"])
+        setup_logging(self.dirs["logs"], console=show_logs)
         self.setStyleSheet(APP_QSS)
 
         from app.config import Settings

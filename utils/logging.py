@@ -34,8 +34,13 @@ class RedactingFormatter(logging.Formatter):
         return super().format(record)
 
 
-def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> logging.Logger:
-    """Configure root logging once. Returns the 'localvoiceagent' logger."""
+def setup_logging(log_dir: Path | None = None, level: int = logging.INFO,
+                  console: bool = True) -> logging.Logger:
+    """Configure root logging once. Returns the 'localvoiceagent' logger.
+
+    ``console=False`` keeps the terminal quiet (logs still go to the file);
+    pass ``--show-logs`` at launch to stream them live to stderr.
+    """
     global _configured
     root = logging.getLogger("localvoiceagent")
     if _configured and root.handlers:
@@ -43,9 +48,10 @@ def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> log
     root.setLevel(level)
     root.propagate = False
 
-    console = logging.StreamHandler(sys.stderr)
-    console.setFormatter(RedactingFormatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
-    root.addHandler(console)
+    if console:
+        stream = logging.StreamHandler(sys.stderr)
+        stream.setFormatter(RedactingFormatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+        root.addHandler(stream)
 
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
