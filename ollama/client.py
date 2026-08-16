@@ -46,6 +46,18 @@ class OllamaClient:
         except ValueError as exc:
             raise OllamaError("Ollama returned an invalid response") from exc
 
+    def _get(self, path: str, timeout: float | None = None) -> dict[str, Any]:
+        try:
+            resp = self.session.get(self._url(path), timeout=timeout or self.timeout)
+        except requests.RequestException as exc:
+            raise OllamaError(f"Ollama unreachable at {self.host}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise OllamaError(f"Ollama API error ({resp.status_code}): {resp.text[:300]}", resp.status_code)
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise OllamaError("Ollama returned an invalid response") from exc
+
     # -------------------------------------------------------------- checking
 
     def ping(self) -> bool:
@@ -56,7 +68,8 @@ class OllamaClient:
             return False
 
     def list_models(self) -> list[dict[str, Any]]:
-        data = self._post("/api/tags", {})
+        # /api/tags is a GET endpoint — POSTing to it returns 405.
+        data = self._get("/api/tags")
         return data.get("models", [])
 
     def model_installed(self, name: str) -> bool:
@@ -119,9 +132,15 @@ class OllamaClient:
             raise OllamaError(
                 f"Ollama chat error ({resp.status_code}): {resp.text[:300]}", resp.status_code
             )
-        for raw in resp.iter_lines(decode_unicode=True):
+        # decode_unicode=True only decodes when the response declares an
+        # encoding; Ollama's streaming responses often don't (no charset in
+        # Content-Type), so lines can still arrive as bytes. Decode them
+        # explicitly instead of relying on that flag.
+        for raw in resp.iter_lines():
             if not raw:
                 continue
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
             line = raw.strip()
             if line.startswith("data:"):
                 line = line[5:].strip()

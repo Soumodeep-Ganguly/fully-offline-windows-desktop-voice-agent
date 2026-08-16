@@ -161,12 +161,13 @@ class DependencyManager:
                 and (self.models_dir / "voices-v1.0.bin").exists(),
             )
         if name.startswith("Whisper model"):
+            model = name.removeprefix("Whisper model (").removesuffix(")")
             return InstallPlan(
-                name=name, purpose="Speech-to-text weights (cached on first load)",
+                name=name, purpose="Speech-to-text model (stored in the models folder)",
                 category=status.category, internet_required=True,
                 approx_size_mb=485 if "small" in name else 145, optional=status.optional,
                 install=lambda prog: self._warm_whisper(prog),
-                verify=lambda: True,  # verified by the check after loading
+                verify=lambda: self._whisper_ready(model),
             )
         return None
 
@@ -211,23 +212,31 @@ class DependencyManager:
         progress(60.0, "Downloading Kokoro voices (130 MB)...")
         self.model_manager.install_local_model("voices-v1.0.bin", progress)
 
-    def _warm_whisper(self, progress) -> None:
-        """Trigger the one-time model download by loading the engine."""
-        progress(10.0, "Downloading Whisper weights (needs Internet once)...")
-        from stt.whisper_engine import WhisperEngine
+    def _whisper_ready(self, model: str) -> bool:
+        """True when the whisper-<size> snapshot is present in the models dir."""
+        if self.models_dir is None:
+            return False
+        from stt.whisper_engine import local_model_dir
 
+        return (local_model_dir(self.models_dir, model) / "model.bin").exists()
+
+    def _warm_whisper(self, progress) -> None:
+        """Download the faster-whisper snapshot into the models folder."""
+        if self.models_dir is None:
+            raise InstallError("models directory unavailable")
+        progress(10.0, "Downloading Whisper weights (needs Internet once)...")
         model = self.settings.whisper_model if self.settings else "small"
-        # Pre-download with real progress (huggingface_hub streams the files
-        # itself and never reports back, which made this step look stuck).
         self._download_whisper_model(model, progress)
-        engine = WhisperEngine(model=model, cpu_threads=2, local_files_only=True)
-        engine.load()
-        engine.unload()
-        progress(100.0, "Whisper weights cached")
+        if not self._whisper_ready(model):
+            raise InstallError("Whisper model download did not complete")
+        progress(100.0, "Whisper model installed")
 
     def _download_whisper_model(self, model: str, progress) -> None:
-        """Download the faster-whisper snapshot to the HF cache with a tqdm
-        hook so the progress dialog shows percentage movement."""
+        """Download the faster-whisper snapshot into
+        <models>/whisper-<size> with a tqdm hook so the progress dialog
+        shows percentage movement."""
+        if self.models_dir is None:
+            raise InstallError("models directory unavailable")
         import os
 
         # Quiet the symlink warning that confuses users on Windows.
@@ -240,8 +249,12 @@ class DependencyManager:
                 f"Could not reach the model download service: {exc}"
             ) from exc
 
+        from stt.whisper_engine import local_model_dir
+
         repo = f"Systran/faster-whisper-{model}"
         label = f"Downloading {model} Whisper model"
+        dest_dir = local_model_dir(self.models_dir, model)
+        dest_dir.mkdir(parents=True, exist_ok=True)
 
         class _ProgressTqdm(tqdm):  # type: ignore[misc]
             def update(self, n=1):
@@ -252,7 +265,9 @@ class DependencyManager:
                     progress(0.0, label)
 
         try:
-            snapshot_download(repo_id=repo, tqdm_class=_ProgressTqdm)
+            snapshot_download(
+                repo_id=repo, local_dir=str(dest_dir), tqdm_class=_ProgressTqdm,
+            )
         except Exception as exc:  # noqa: BLE001
             raise InstallError(f"Whisper model download failed: {exc}") from exc
 

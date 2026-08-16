@@ -124,9 +124,14 @@ def pull_ollama_model(host: str, model: str, progress: ProgressCB = None) -> Non
         ) as resp:
             if resp.status_code >= 400:
                 raise InstallError(f"Pull failed ({resp.status_code}): {resp.text[:300]}")
-            for raw in resp.iter_lines(decode_unicode=True):
+            # decode_unicode=True only decodes when the response declares an
+            # encoding; Ollama's streaming responses often don't, so lines can
+            # arrive as bytes. Decode them explicitly instead.
+            for raw in resp.iter_lines():
                 if not raw:
                     continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
                 line = raw.strip()
                 if line.startswith("data:"):
                     line = line[5:].strip()

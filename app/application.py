@@ -221,6 +221,7 @@ class VoiceAgentApplication(QApplication):
             model=self.settings.whisper_model,
             language=self.settings.get("voice_input.language", "en"),
             cpu_threads=int(self.settings.get("voice_input.cpu_threads", 0) or 0),
+            models_dir=self.dirs["models"],
         )
         self.vad = SileroVAD(default_model_path(self.dirs["models"]))
 

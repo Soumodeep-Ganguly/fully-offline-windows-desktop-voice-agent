@@ -71,3 +71,22 @@ def test_category_values():
     assert checks.CORE == "core"
     assert checks.AI_CORE == "ai_core"
     assert checks.VOICE_INPUT == "voice_input"
+
+
+def test_check_whisper_model_uses_local_models_dir(tmp_path):
+    missing = checks.check_whisper_model(models_dir=tmp_path, model="small")
+    assert missing.present is False
+
+    model_dir = tmp_path / "whisper-small"
+    model_dir.mkdir()
+    (model_dir / "model.bin").write_bytes(b"fake")
+
+    present = checks.check_whisper_model(models_dir=tmp_path, model="small")
+    assert present.present is True
+
+
+def test_check_whisper_model_ignores_incomplete_download(tmp_path):
+    # A partial snapshot (dir exists, model.bin missing) is still "missing".
+    (tmp_path / "whisper-small").mkdir()
+    status = checks.check_whisper_model(models_dir=tmp_path, model="small")
+    assert status.present is False

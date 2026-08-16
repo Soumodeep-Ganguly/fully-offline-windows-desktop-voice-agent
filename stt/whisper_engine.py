@@ -4,20 +4,34 @@ Deliberately uses faster-whisper (CTranslate2) instead of openai-whisper +
 torch: int8 CPU inference with a much smaller RAM footprint, which matters on
 a 16 GB machine. Default model: small (configurable: tiny/base/small/medium).
 
-The model weights are cached by huggingface-hub on first load — that is a
-one-time, user-consented download at setup time; after that, operation is
-fully offline.
+The weights live in the app's own models folder
+(``%LOCALAPPDATA%/LocalVoiceAgent/models/whisper-<size>``), downloaded once at
+setup time with user consent via ``snapshot_download(local_dir=...)``. The
+engine always loads them by local path — it never resolves a repo id, so
+after setup the app is fully offline.
 """
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import numpy as np
 
 from stt.base import STTEngine
 
 SUPPORTED_MODELS = ("tiny", "base", "small", "medium")
+
+
+def local_model_dir(models_dir, model: str) -> Path:
+    """Directory where the faster-whisper snapshot for a size is stored.
+
+    Mirrors the other local models (silero/kokoro) under
+    ``%LOCALAPPDATA%/LocalVoiceAgent/models``. ``models_dir`` may be a
+    ``Path`` or ``str``.
+    """
+    return Path(models_dir) / f"whisper-{model}"
+
 
 _HEAVY_WARNING = {
     "medium": "The 'medium' Whisper model is heavy for CPU transcription and "
@@ -28,13 +42,15 @@ _HEAVY_WARNING = {
 class WhisperEngine(STTEngine):
     def __init__(self, model: str = "small", language: str = "en",
                  cpu_threads: int = 0, compute_type: str = "int8",
-                 local_files_only: bool = False) -> None:
+                 local_files_only: bool = False, models_dir=None) -> None:
         self.model_name = model if model in SUPPORTED_MODELS else "small"
         self.language = language or None
         self.cpu_threads = cpu_threads
         self.compute_type = compute_type
-        # True when the setup flow pre-downloaded the weights — load from the
-        # HF cache without touching the network again.
+        # When set, the engine loads ``models_dir/whisper-<size>`` by path and
+        # never resolves a repo id — fully offline. When None (dev/tests
+        # without a models dir), it falls back to the bare model name.
+        self.models_dir = Path(models_dir) if models_dir is not None else None
         self.local_files_only = local_files_only
         self._model = None
 
@@ -59,8 +75,17 @@ class WhisperEngine(STTEngine):
         from faster_whisper import WhisperModel  # type: ignore
 
         threads = self.cpu_threads or 0
+        model_ref = self.model_name
+        if self.models_dir is not None:
+            path = local_model_dir(self.models_dir, self.model_name)
+            if not (path / "model.bin").exists():
+                raise FileNotFoundError(
+                    f"Whisper model not found at {path}. Use the Setup dialog "
+                    "to download it (requires Internet once)."
+                )
+            model_ref = str(path)
         self._model = WhisperModel(
-            self.model_name,
+            model_ref,
             device="cpu",
             compute_type=self.compute_type,
             cpu_threads=threads if threads > 0 else None,

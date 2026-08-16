@@ -1,8 +1,9 @@
 """STT model management.
 
-faster-whisper downloads weights through huggingface-hub on first load into
-the user cache. This module reports availability/status so the setup dialog
-can tell the user what will happen before anything is downloaded.
+faster-whisper weights live in the app's models folder as
+``whisper-<size>`` snapshots (downloaded once at setup time with consent).
+This module reports availability/status so the setup dialog can tell the
+user what will happen before anything is downloaded.
 """
 
 from __future__ import annotations

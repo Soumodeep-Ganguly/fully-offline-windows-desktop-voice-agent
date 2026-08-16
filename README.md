@@ -65,7 +65,9 @@ install missing pieces with explicit Yes/No prompts:
    ollama pull qwen3.5:9b
    ```
    (or answer YES in the app and it will pull them for you with progress).
-2. **Whisper** — weights download once into the huggingface cache on first use.
+2. **Whisper** — `Systran/faster-whisper-*` snapshot →
+   `%LOCALAPPDATA%\LocalVoiceAgent\models\whisper-<size>` (loaded by path,
+   never from the network).
 3. **Silero VAD** — `silero_vad.onnx` → `%LOCALAPPDATA%\LocalVoiceAgent\models`.
 4. **Kokoro** — `kokoro-v1.0.onnx` + `voices-v1.0.bin` → same folder
    (`pip install kokoro-onnx` for the engine).

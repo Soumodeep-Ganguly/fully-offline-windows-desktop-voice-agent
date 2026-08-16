@@ -184,27 +184,16 @@ def check_faster_whisper() -> DependencyStatus:
     )
 
 
-def check_whisper_model(cache_root: Path | None = None, model: str = "small") -> DependencyStatus:
-    """Check the huggingface cache for the whisper-<size> weights."""
-    present = False
-    roots = [cache_root] if cache_root else []
-    import os
+def check_whisper_model(models_dir: Path | None = None, model: str = "small") -> DependencyStatus:
+    """Check the local models directory for the whisper-<size> snapshot."""
+    from stt.whisper_engine import local_model_dir
 
-    hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        roots.append(Path(hf_home) / "hub")
-    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-    for root in roots:
-        if root and root.exists():
-            for child in root.iterdir():
-                if f"whisper-{model}" in child.name.lower():
-                    present = True
-                    break
-        if present:
-            break
+    path = local_model_dir(models_dir, model) if models_dir is not None else None
+    present = path is not None and (path / "model.bin").exists()
     return DependencyStatus(
         name=f"Whisper model ({model})", category=VOICE_INPUT, present=present,
-        message="Cached" if present else "Downloaded on first load (needs Internet once)",
+        message="Installed" if present
+        else "Downloaded to the models folder (needs Internet once)",
         installable=True,
         internet_required=True,
     )
@@ -317,7 +306,9 @@ def run_all_checks(settings=None, client=None) -> list[DependencyStatus]:
     else:
         models_dir = Path.home() / "AppData" / "Local" / "LocalVoiceAgent" / "models"
 
-    results.append(check_whisper_model(model=settings.whisper_model if settings else "small"))
+    results.append(check_whisper_model(
+        models_dir=models_dir, model=settings.whisper_model if settings else "small",
+    ))
     results.append(check_silero_model(models_dir))
     results.append(check_kokoro(models_dir))
 
