@@ -2,7 +2,7 @@ import pytest
 
 from ollama.model_router import ModelRouter
 
-AGENT = "nexuz/qwen3.5-agent:4b"
+AGENT = "qwen3.5:4b"
 REASONING = "qwen3.5:9b"
 
 

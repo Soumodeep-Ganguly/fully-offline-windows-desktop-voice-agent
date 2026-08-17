@@ -59,10 +59,10 @@ def test_list_models_uses_get(monkeypatch):
         status_code = 200
 
         def json(self):
-            return {"models": [{"name": "nexuz/qwen3.5-agent:4b"}]}
+            return {"models": [{"name": "qwen3.5:4b"}]}
 
     client = OllamaClient(host="http://127.0.0.1:11434")
     monkeypatch.setattr(client.session, "get", lambda url, timeout=None: (calls.update(url=url), FakeResp())[1])
 
-    assert client.list_models() == [{"name": "nexuz/qwen3.5-agent:4b"}]
+    assert client.list_models() == [{"name": "qwen3.5:4b"}]
     assert calls["url"].endswith("/api/tags")

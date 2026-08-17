@@ -83,6 +83,22 @@ def detect_hardware() -> HardwareInfo:
     return info
 
 
+def has_internet(timeout: float = 3.0) -> bool:
+    """True when the machine can reach the internet (used at startup to
+    decide whether Ollama cloud models can be used instead of local ones).
+
+    A quick HEAD-style GET with a short timeout; any HTTP status counts as
+    "online" (we only care that a route exists, not that the page is 200).
+    """
+    try:
+        import requests
+
+        requests.get("https://ollama.com", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
 def recommended_worker_threads(ram_total_gb: float | None = None) -> int:
     """Conservative worker limit so Whisper/Ollama/Kokoro don't compete for
     every CPU thread at once on a low-resource machine."""

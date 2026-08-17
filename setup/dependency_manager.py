@@ -25,6 +25,15 @@ from setup.installer import (
 )
 from setup.model_manager import ModelManager
 
+def _approx_model_mb(name: str) -> float:
+    """Rough download size (MB) for a model tag, e.g. "qwen3.5:4b" -> 4 GB."""
+    import re
+
+    match = re.search(r"(\d+(?:\.\d+)?)\s*b\b", name)
+    gb = float(match.group(1)) if match else 4.0
+    return gb * 1024
+
+
 # pip package name -> (import module, category)
 _PIP_PACKAGES = {
     "PySide6": ("PySide6", checks.CORE),
@@ -53,11 +62,13 @@ class InstallPlan:
 
 class DependencyManager:
     def __init__(self, settings=None, client=None, memory=None,
-                 models_dir=None, ollama_host: str | None = None) -> None:
+                 models_dir=None, ollama_host: str | None = None,
+                 cloud_model: str | None = None) -> None:
         self.settings = settings
         self.client = client
         self.memory = memory
         self.models_dir = models_dir
+        self.cloud_model = cloud_model
         self.ollama_host = ollama_host or (settings.llm_host if settings else "http://127.0.0.1:11434")
         self.model_manager = ModelManager(self.models_dir, self.ollama_host) if models_dir else None
 
@@ -72,7 +83,7 @@ class DependencyManager:
     # ---------------------------------------------------------------- checks
 
     def check_all(self) -> list[DependencyStatus]:
-        statuses = checks.run_all_checks(self.settings, self.client)
+        statuses = checks.run_all_checks(self.settings, self.client, self.cloud_model)
         if self.on_status_update:
             self.on_status_update(statuses)
         return statuses
@@ -136,11 +147,13 @@ class DependencyManager:
                 approx_size_mb=900, optional=status.optional,
                 install=self._install_ollama, verify=self._verify_ollama_running,
             )
-        if name in ("nexuz/qwen3.5-agent:4b", "qwen3.5:9b"):
+        if ":" in name and not name.endswith("cloud"):
+            # Any local Ollama model (e.g. qwen3.5:4b, gemma4:e4b). Cloud
+            # models are never "missing" — they are reported as satisfied.
             return InstallPlan(
-                name=name, purpose="AI model for the agent",
+                name=name, purpose="AI model for the agent (offline fallback)",
                 category=status.category, internet_required=True,
-                approx_size_mb=4096 if "4b" in name else 10240, optional=status.optional,
+                approx_size_mb=_approx_model_mb(name), optional=status.optional,
                 install=lambda prog: self.model_manager.pull(name, prog)
                 if self.model_manager else (_ for _ in ()).throw(InstallError("models dir missing")),
                 verify=lambda: self.client is not None and self.client.model_installed(name),
@@ -305,7 +318,7 @@ class DependencyManager:
                 self._skip_this_startup.add(plan.name)
                 self._record(plan.name, "failed")
         # Re-check after any installation attempts.
-        final = checks.run_all_checks(self.settings, self.client)
+        final = checks.run_all_checks(self.settings, self.client, self.cloud_model)
         required_missing = [
             s for s in checks.missing_statuses(final)
             if not s.optional and s.name not in self._skip_this_startup

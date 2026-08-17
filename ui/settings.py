@@ -9,15 +9,30 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from app.config import AGENT_NAME_SUGGESTIONS
+from audio.microphone import Microphone
+from audio.speaker import Speaker
 from stt.whisper_engine import SUPPORTED_MODELS
+
+DEFAULT_LOCAL_MODELS = [
+    "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3.5:27b",
+    "gemma4:e2b", "gemma4:e4b", "gemma4:12b", "nemotron-3-nano:4b",
+]
+DEFAULT_CLOUD_MODELS = [
+    "gemma4:cloud", "gemma4:31b-cloud", "deepseek-v4-flash:cloud",
+    "glm-5.2:cloud", "glm-5.1:cloud", "minimax-m2.7:cloud", "minimax-m3:cloud",
+    "qwen3.5:cloud", "qwen3.5:397b-cloud", "nemotron-3-nano:30b-cloud",
+]
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings, dependency_manager=None, memory=None, parent=None) -> None:
+    def __init__(self, settings, dependency_manager=None, memory=None, parent=None,
+                 cloud_auth_failed: bool = False) -> None:
         super().__init__(parent)
         self.settings = settings
         self.dependency_manager = dependency_manager
         self.memory = memory
+        self.cloud_auth_failed = cloud_auth_failed
         self.setWindowTitle("LocalVoiceAgent — Settings")
         self.resize(640, 560)
 
@@ -51,6 +66,33 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(page, title)
         return page
 
+    @staticmethod
+    def _fill_device_combo(combo: QComboBox, devices: list[dict], current: str | None) -> None:
+        """Populate a non-editable dropdown with the available audio devices
+        (plus "Default"), preserving the saved selection if it still exists."""
+        combo.addItem("Default")
+        seen: set[str] = set()
+        for dev in devices:
+            name = dev.get("name", "")
+            if name and name not in seen:
+                seen.add(name)
+                combo.addItem(name)
+        if current and combo.findText(current) >= 0:
+            combo.setCurrentText(current)
+        elif current:
+            combo.addItem(current)
+            combo.setCurrentText(current)
+
+    @staticmethod
+    def _select_current(combo: QComboBox, current: str) -> None:
+        """Select ``current`` in a choices dropdown, appending it if the saved
+        value is no longer one of the choices."""
+        if current and combo.findText(current) >= 0:
+            combo.setCurrentText(current)
+        elif current:
+            combo.addItem(current)
+            combo.setCurrentText(current)
+
     def _build_general(self) -> None:
         s = self.settings
         self.chk_start_with_windows = QCheckBox()
@@ -60,7 +102,15 @@ class SettingsDialog(QDialog):
         self.cmb_theme = QComboBox()
         self.cmb_theme.addItems(["dark", "light"])
         self.cmb_theme.setCurrentText(s.get("general.theme", "dark"))
+        self.cmb_agent_name = QComboBox()
+        self.cmb_agent_name.setEditable(True)
+        self.cmb_agent_name.addItems(AGENT_NAME_SUGGESTIONS)
+        self._select_current(self.cmb_agent_name, s.get("general.agent_name", "Luna"))
+        self.ed_user_name = QLineEdit(s.get("general.user_name", ""))
+        self.ed_user_name.setPlaceholderText("e.g. Alex")
         self._add_tab("General", [
+            ("Assistant name", self.cmb_agent_name),
+            ("What it calls you", self.ed_user_name),
             ("Start with Windows", self.chk_start_with_windows),
             ("Show floating widget", self.chk_show_widget),
             ("Theme", self.cmb_theme),
@@ -69,8 +119,8 @@ class SettingsDialog(QDialog):
     def _build_voice_input(self) -> None:
         s = self.settings
         self.cmb_mic = QComboBox()
-        self.cmb_mic.setEditable(True)
-        self.cmb_mic.addItem(s.get("voice_input.microphone") or "Default")
+        self._fill_device_combo(self.cmb_mic, Microphone().list_devices(),
+                                s.get("voice_input.microphone"))
         self.cmb_stt = QComboBox()
         self.cmb_stt.addItems(["whisper"])
         self.cmb_stt.setCurrentText(s.get("voice_input.stt_engine", "whisper"))
@@ -111,8 +161,8 @@ class SettingsDialog(QDialog):
     def _build_voice_output(self) -> None:
         s = self.settings
         self.cmb_speaker = QComboBox()
-        self.cmb_speaker.setEditable(True)
-        self.cmb_speaker.addItem(s.get("voice_output.speaker") or "Default")
+        self._fill_device_combo(self.cmb_speaker, Speaker().list_devices(),
+                                s.get("voice_output.speaker"))
         self.cmb_tts = QComboBox()
         self.cmb_tts.addItems(["kokoro", "piper"])
         self.cmb_tts.setCurrentText(s.get("voice_output.tts_engine", "kokoro"))
@@ -138,11 +188,13 @@ class SettingsDialog(QDialog):
     def _build_llm(self) -> None:
         s = self.settings
         self.cmb_host = QLineEdit(s.get("llm.host", "http://127.0.0.1:11434"))
-        self.cmb_agent = QLineEdit(s.get("llm.agent_model", "nexuz/qwen3.5-agent:4b"))
-        self.cmb_reasoning = QLineEdit(s.get("llm.reasoning_model", "qwen3.5:9b"))
-        self.cmb_routing = QComboBox()
-        self.cmb_routing.addItems(["auto", "4b_only", "9b_only"])
-        self.cmb_routing.setCurrentText(s.get("llm.routing", "auto"))
+        self.cmb_local = QComboBox()
+        self.cmb_local.addItems(s.get("llm.local_model_choices", DEFAULT_LOCAL_MODELS))
+        self._select_current(self.cmb_local, s.get("llm.local_model", "qwen3.5:4b"))
+        self.cmb_cloud = QComboBox()
+        self.cmb_cloud.addItems(s.get("llm.cloud_model_choices", DEFAULT_CLOUD_MODELS))
+        self._select_current(self.cmb_cloud,
+                             s.get("llm.cloud_model", "deepseek-v4-flash:cloud"))
         self.spin_ctx = QSpinBox()
         self.spin_ctx.setRange(1024, 32768)
         self.spin_ctx.setValue(int(s.get("llm.context_size", 4096)))
@@ -152,11 +204,13 @@ class SettingsDialog(QDialog):
         self.spin_temp.setValue(float(s.get("llm.temperature", 0.2)))
         self.chk_tools = QCheckBox()
         self.chk_tools.setChecked(bool(s.get("llm.tools_enabled", True)))
+        self.chk_cloud = QCheckBox()
+        self.chk_cloud.setChecked(bool(s.get("llm.use_cloud_models", True)))
         self._add_tab("LLM", [
             ("Ollama host", self.cmb_host),
-            ("Agent model (4B)", self.cmb_agent),
-            ("Reasoning model (9B)", self.cmb_reasoning),
-            ("Routing mode", self.cmb_routing),
+            ("Local model (offline)", self.cmb_local),
+            ("Cloud model (online)", self.cmb_cloud),
+            ("Use cloud model when online", self.chk_cloud),
             ("Context size", self.spin_ctx),
             ("Temperature", self.spin_temp),
             ("Tools enabled", self.chk_tools),
@@ -203,8 +257,32 @@ class SettingsDialog(QDialog):
                        "repaired from the Setup dialog.")
         label.setWordWrap(True)
         layout.addWidget(label)
+
+        if self.cloud_auth_failed:
+            box = QGroupBox("Ollama cloud sign-in required")
+            v = QVBoxLayout(box)
+            intro = QLabel("Your cloud model returned <b>401 Unauthorized</b>, so the "
+                           "assistant is using the local model instead. To use cloud "
+                           "models:")
+            intro.setWordWrap(True)
+            v.addWidget(intro)
+            step1 = QLabel('1. In a terminal, run <code>ollama signin</code> — it opens '
+                           'a browser where you log in with your Ollama account.')
+            step1.setWordWrap(True)
+            v.addWidget(step1)
+            step2 = QLabel("2. Save these settings — the app will retry the cloud model.")
+            step2.setWordWrap(True)
+            v.addWidget(step2)
+            layout.addWidget(box)
+        elif self.settings.use_cloud_models:
+            hint = QLabel("Cloud models are enabled. Sign in once with "
+                          "<code>ollama signin</code> in a terminal to use them.")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+
         self.lbl_status = QLabel("Run a check to see current status.")
         layout.addWidget(self.lbl_status)
+        layout.addStretch(1)
         self.tabs.addTab(page, "Dependencies")
 
     # ------------------------------------------------------------------ save
@@ -216,6 +294,8 @@ class SettingsDialog(QDialog):
                 "start_with_windows": self.chk_start_with_windows.isChecked(),
                 "show_floating_widget": self.chk_show_widget.isChecked(),
                 "theme": self.cmb_theme.currentText(),
+                "agent_name": self.cmb_agent_name.currentText().strip() or "Luna",
+                "user_name": self.ed_user_name.text().strip(),
             },
             "voice_input": {
                 "microphone": self.cmb_mic.currentText() if self.cmb_mic.currentText() != "Default" else None,
@@ -238,9 +318,9 @@ class SettingsDialog(QDialog):
             },
             "llm": {
                 "host": self.cmb_host.text(),
-                "agent_model": self.cmb_agent.text(),
-                "reasoning_model": self.cmb_reasoning.text(),
-                "routing": self.cmb_routing.currentText(),
+                "local_model": self.cmb_local.currentText(),
+                "cloud_model": self.cmb_cloud.currentText(),
+                "use_cloud_models": self.chk_cloud.isChecked(),
                 "context_size": self.spin_ctx.value(),
                 "temperature": self.spin_temp.value(),
                 "tools_enabled": self.chk_tools.isChecked(),

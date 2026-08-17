@@ -1,7 +1,7 @@
 from ollama.client import OllamaError
 from ollama.resource_manager import LLMResourceManager
 
-AGENT = "nexuz/qwen3.5-agent:4b"
+AGENT = "qwen3.5:4b"
 REASONING = "qwen3.5:9b"
 
 
@@ -76,6 +76,19 @@ def test_expire_idle_9b_unloads_but_agent_stays_warm():
     assert REASONING in resources.client.unloaded
     resources.prepare(AGENT)
     assert AGENT in resources.resident_models
+
+
+def test_single_model_setup_does_not_unload_rewarm():
+    # agent == reasoning (single-model setup): prepare() must not unload and
+    # re-warm the same model on every call.
+    resources = LLMResourceManager(
+        client=FakeClient(), agent_model="qwen3.5:4b",
+        reasoning_model="qwen3.5:4b", keep_alive="10m", ram_provider=lambda: 12.0,
+    )
+    resources.prepare("qwen3.5:4b")
+    resources.prepare("qwen3.5:4b")
+    assert resources.client.unloaded == []
+    assert resources.client.warmed == ["qwen3.5:4b", "qwen3.5:4b"]
 
 
 def test_shutdown_unloads_everything():

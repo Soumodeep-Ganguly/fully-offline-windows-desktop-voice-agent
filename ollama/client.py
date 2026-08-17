@@ -173,6 +173,36 @@ class OllamaClient:
             payload["options"] = options
         return self._post("/api/chat", payload)
 
+    # -------------------------------------------------------------- cloud
+
+    def probe_cloud(self, model: str, timeout: float = 8.0) -> str:
+        """Check whether a cloud model is usable (sign-in + reachability).
+
+        A 1-token chat with ``keep_alive=0`` keeps the probe cheap, and an
+        unsigned-in user gets a fast 401 back before any inference runs.
+        Returns ``"ok"`` (200), ``"unauthorized"`` (401), or ``"error"``
+        (connection failure or any other status).
+        """
+        try:
+            resp = self.session.post(
+                self._url("/api/chat"),
+                data=json.dumps({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                    "keep_alive": 0,
+                    "options": {"num_predict": 1},
+                }),
+                timeout=timeout,
+            )
+        except requests.RequestException:
+            return "error"
+        if resp.status_code == 200:
+            return "ok"
+        if resp.status_code == 401:
+            return "unauthorized"
+        return "error"
+
     # -------------------------------------------------------------- memory
 
     def unload_model(self, name: str) -> None:

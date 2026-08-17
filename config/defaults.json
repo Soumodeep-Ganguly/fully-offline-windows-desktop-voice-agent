@@ -5,7 +5,9 @@
     "show_floating_widget": true,
     "widget_position": [20, 120],
     "theme": "dark",
-    "startup_behavior": "start_in_background"
+    "startup_behavior": "start_in_background",
+    "agent_name": "Luna",
+    "user_name": ""
   },
   "voice_input": {
     "microphone": null,
@@ -29,9 +31,18 @@
   },
   "llm": {
     "host": "http://127.0.0.1:11434",
-    "agent_model": "nexuz/qwen3.5-agent:4b",
-    "reasoning_model": "qwen3.5:9b",
-    "routing": "auto",
+    "local_model": "qwen3.5:4b",
+    "local_model_choices": [
+      "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3.5:27b",
+      "gemma4:e2b", "gemma4:e4b", "gemma4:12b", "nemotron-3-nano:4b"
+    ],
+    "use_cloud_models": true,
+    "cloud_model": "deepseek-v4-flash:cloud",
+    "cloud_model_choices": [
+      "gemma4:cloud", "gemma4:31b-cloud", "deepseek-v4-flash:cloud",
+      "glm-5.2:cloud", "glm-5.1:cloud", "minimax-m2.7:cloud", "minimax-m3:cloud",
+      "qwen3.5:cloud", "qwen3.5:397b-cloud", "nemotron-3-nano:30b-cloud"
+    ],
     "context_size": 4096,
     "temperature": 0.2,
     "keep_alive": "10m",

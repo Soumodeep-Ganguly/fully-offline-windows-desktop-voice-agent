@@ -173,6 +173,37 @@ def check_ollama_model(client, model_name: str, required: bool = True) -> Depend
     )
 
 
+def check_ollama_cloud(client, model_name: str) -> DependencyStatus:
+    """Probe the chosen cloud model to verify sign-in and availability.
+
+    ``client.probe_cloud`` sends a 1-token chat: a 401 means the user is not
+    signed in to their Ollama account (fix: ``ollama signin``); any other
+    failure means the cloud model is unreachable. Never disables voice — it
+    is reported for information and the app falls back to the local model.
+    """
+    name = f"Cloud model ({model_name})"
+    try:
+        status = client.probe_cloud(model_name)
+    except Exception:  # noqa: BLE001 - a broken probe must not break startup
+        status = "error"
+    if status == "ok":
+        return DependencyStatus(
+            name=name, category=AI_CORE, present=True, version="",
+            message="Signed in — cloud model ready", installable=False, optional=True,
+        )
+    if status == "unauthorized":
+        return DependencyStatus(
+            name=name, category=AI_CORE, present=False, version="",
+            message="Not signed in — run 'ollama signin' in a terminal",
+            installable=False, optional=True,
+        )
+    return DependencyStatus(
+        name=name, category=AI_CORE, present=False, version="",
+        message="Cloud model unavailable — run 'ollama signin' and check internet",
+        installable=False, optional=True,
+    )
+
+
 def check_faster_whisper() -> DependencyStatus:
     present = _module_present("faster_whisper")
     return DependencyStatus(
@@ -297,8 +328,13 @@ def check_requests() -> DependencyStatus:
 # ------------------------------------------------------------------ runner
 
 
-def run_all_checks(settings=None, client=None) -> list[DependencyStatus]:
-    """Run every startup check and return statuses."""
+def run_all_checks(settings=None, client=None, cloud_model: str | None = None) -> list[DependencyStatus]:
+    """Run every startup check and return statuses.
+
+    ``cloud_model`` (e.g. ``"deepseek-v4-flash:cloud"``) marks the local
+    agent/reasoning model checks as satisfied — the model runs on Ollama's
+    cloud, so no local model download is required.
+    """
     checks: list[Callable[[], DependencyStatus]] = [
         check_python, check_sqlite, check_pyside6, check_requests,
         check_pynput, check_audio_input, check_audio_output,
@@ -321,19 +357,41 @@ def run_all_checks(settings=None, client=None) -> list[DependencyStatus]:
     results.append(check_silero_model(models_dir))
     results.append(check_kokoro(models_dir))
 
-    if settings is not None:
+    if cloud_model:
+        # Cloud mode active — the local Ollama server is not required: the
+        # chosen cloud model is served by Ollama's cloud. Keep the row
+        # visible but satisfied so the Setup Check never flags it as missing.
+        results.append(DependencyStatus(
+            name="Ollama", category=AI_CORE, present=True,
+            version="", message="Cloud mode active — local server not required",
+            installable=False,
+        ))
+    elif settings is not None:
         results.append(check_ollama(settings.llm_host))
     else:
         results.append(check_ollama())
 
+    # The chosen local model is always required — it is the offline fallback
+    # (at least one local model must be present). When a cloud model is
+    # active it is reported as satisfied on top of that.
     if client is not None:
-        agent = settings.agent_model if settings else "nexuz/qwen3.5-agent:4b"
-        reasoning = settings.reasoning_model if settings else "qwen3.5:9b"
-        results.append(check_ollama_model(client, agent, required=True))
-        results.append(check_ollama_model(client, reasoning, required=False))
+        local = settings.local_model if settings else "qwen3.5:4b"
+        results.append(check_ollama_model(client, local, required=True))
     else:
-        results.append(check_ollama_model(None, "nexuz/qwen3.5-agent:4b"))
-        results.append(check_ollama_model(None, "qwen3.5:9b", required=False))
+        results.append(check_ollama_model(None, "qwen3.5:4b"))
+
+    if cloud_model:
+        # Cloud mode active — verify the user is signed in and the model is
+        # reachable. Reported as a missing item when sign-in fails; it never
+        # disables voice (the app falls back to the local model).
+        if client is not None:
+            results.append(check_ollama_cloud(client, cloud_model))
+        else:
+            results.append(DependencyStatus(
+                name=f"Cloud model ({cloud_model})", category=AI_CORE, present=True,
+                version="", message="Ollama cloud — sign-in not verified",
+                installable=False, optional=True,
+            ))
 
     return results
 

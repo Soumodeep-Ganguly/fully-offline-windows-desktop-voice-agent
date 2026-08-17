@@ -12,7 +12,7 @@ import re
 from typing import Any, Callable
 
 from app.events import EventBus, TOPIC_AGENT_STATUS
-from ollama.client import OllamaClient
+from ollama.client import OllamaClient, OllamaError
 from ollama.model_router import ModelRouter
 from ollama.resource_manager import LLMResourceManager
 from response.processor import ResponseProcessor
@@ -46,22 +46,32 @@ class AgentRuntime:
         self.bus = bus
         self.settings = settings
         self._pending = ""
+        # Set once a cloud model returns 401 Unauthorized, so later
+        # utterances skip straight to the local fallback instead of failing
+        # on the cloud model every time.
+        self._cloud_unavailable = False
 
     # ---------------------------------------------------------------- prompt
 
     def build_system_prompt(self) -> str:
-        return (
-            "You are LocalVoiceAgent, a local Windows assistant running fully offline. "
-            "You have access only to the tools explicitly provided in this conversation. "
-            "Rules:\n"
-            "- Never invent tool results. If a tool failed, say it failed.\n"
-            "- Never claim an action succeeded unless the tool returned success.\n"
-            "- Never expose internal reasoning, JSON, or tool metadata to the user.\n"
-            "- Ask for confirmation before destructive actions.\n"
+        agent_name = self.settings.agent_name if self.settings else "Luna"
+        user_name = self.settings.user_name if self.settings else ""
+        rules = [
+            "- Never invent tool results. If a tool failed, say it failed.",
+            "- Never claim an action succeeded unless the tool returned success.",
+            "- Never expose internal reasoning, JSON, or tool metadata to the user.",
+            "- Ask for confirmation before destructive actions.",
             "- Be concise and conversational, like a real assistant: 'Done.', "
-            "'It's open.', 'I couldn't find that.'\n"
-            "- Use tools when necessary; do not use them unnecessarily.\n"
-            "- Remember important user information only through the memory tools."
+            "'It's open.', 'I couldn't find that.'",
+            "- Use tools when necessary; do not use them unnecessarily.",
+            "- Remember important user information only through the memory tools.",
+        ]
+        if user_name:
+            rules.insert(1, f"- The user's name is {user_name} — use it naturally when addressing them.")
+        return (
+            f"You are {agent_name}, a local Windows voice assistant running fully offline. "
+            "You have access only to the tools explicitly provided in this conversation. "
+            "Rules:\n" + "\n".join(rules)
         )
 
     def _memory_context(self, transcript: str) -> str:
@@ -89,7 +99,7 @@ class AgentRuntime:
         deltas (for the transcript UI).
         """
         tool_names = self.registry.tool_names()
-        model = self.router.route(transcript, tool_names)
+        model = self._resolve_model(transcript, tool_names)
         model = self.resources.choose_model(model)
         self._status(f"routing to {model}")
         log.info("[MODEL THINKING] %s", model)
@@ -116,25 +126,41 @@ class AgentRuntime:
             collected_text = ""
             collected_thinking = ""
             tool_calls: list[dict[str, Any]] = []
-            for chunk in self.client.chat_stream(
-                model, messages, tools=self.registry.schemas(),
-                keep_alive=self.resources.keep_alive, options=options,
-            ):
-                msg = chunk.get("message", {})
-                delta = msg.get("content") or ""
-                if delta:
-                    collected_text += delta
-                    if on_chunk:
-                        on_chunk(delta)
-                    self._buffer_sentences(delta, on_sentence)
-                # Reasoning models stream internal chain-of-thought in
-                # ``thinking``. It is never spoken or exposed to the user,
-                # but we track it so a thought-only reply is not reported
-                # as a silent "Done.".
-                thinking = msg.get("thinking") or ""
-                if thinking and len(collected_thinking) < 8192:
-                    collected_thinking += thinking
-                tool_calls.extend(msg.get("tool_calls") or [])
+            try:
+                for chunk in self.client.chat_stream(
+                    model, messages, tools=self.registry.schemas(),
+                    keep_alive=self.resources.keep_alive, options=options,
+                ):
+                    msg = chunk.get("message", {})
+                    delta = msg.get("content") or ""
+                    if delta:
+                        collected_text += delta
+                        if on_chunk:
+                            on_chunk(delta)
+                        self._buffer_sentences(delta, on_sentence)
+                    # Reasoning models stream internal chain-of-thought in
+                    # ``thinking``. It is never spoken or exposed to the user,
+                    # but we track it so a thought-only reply is not reported
+                    # as a silent "Done.".
+                    thinking = msg.get("thinking") or ""
+                    if thinking and len(collected_thinking) < 8192:
+                        collected_thinking += thinking
+                    tool_calls.extend(msg.get("tool_calls") or [])
+            except OllamaError as exc:
+                # A cloud model that is not authorized (401) must not break
+                # every utterance: retry this turn with the local fallback
+                # and remember the failure for subsequent utterances.
+                if exc.status == 401 and self._is_cloud_model(model):
+                    fallback = self._fallback_local_model()
+                    if not fallback or fallback == model:
+                        raise
+                    self._cloud_unavailable = True
+                    self._notify_cloud_fallback(model, fallback)
+                    log.warning("[CLOUD FALLBACK] %s unauthorized (401) — using %s",
+                                model, fallback)
+                    model = fallback
+                    continue
+                raise
 
             messages.append(
                 {"role": "assistant", "content": collected_text,
@@ -189,6 +215,40 @@ class AgentRuntime:
         return final_text
 
     # ---------------------------------------------------------------- helpers
+
+    def _is_cloud_model(self, model: str) -> bool:
+        """Cloud models carry a ``:cloud`` (or ``-cloud``) tag."""
+        return bool(model and model.endswith("cloud"))
+
+    def _fallback_local_model(self) -> str | None:
+        """The local model to use when the cloud model is unavailable."""
+        if self.settings is None:
+            return None
+        return self.settings.local_model or None
+
+    def _resolve_model(self, transcript: str, tool_names: list[str]) -> str:
+        """Route normally, but skip the cloud model once it has proven
+        unauthorized (401) so later utterances go straight to the local
+        fallback instead of failing on the cloud model again."""
+        if self._cloud_unavailable:
+            fallback = self._fallback_local_model()
+            if fallback:
+                return fallback
+        return self.router.route(transcript, tool_names)
+
+    def reset_cloud_fallback(self) -> None:
+        """Re-allow the cloud model (e.g. after the user signs in to Ollama
+        or changes model settings)."""
+        self._cloud_unavailable = False
+
+    def _notify_cloud_fallback(self, cloud_model: str, local_model: str) -> None:
+        if self.bus:
+            self.bus.publish(TOPIC_AGENT_STATUS, {
+                "status": "cloud_unavailable",
+                "detail": (f"The cloud model {cloud_model} is not authorized (401). "
+                           f"Switched to the local model {local_model}. "
+                           "Run 'ollama signin' and save Settings to use cloud models again."),
+            })
 
     def _buffer_sentences(self, delta: str, on_sentence: Callable[[str], None] | None) -> None:
         """Emit completed sentences from the stream buffer as they close."""

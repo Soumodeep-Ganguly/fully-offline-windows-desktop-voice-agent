@@ -18,6 +18,12 @@ from utils.system import detect_hardware, recommended_worker_threads
 
 PROFILE = "LOW_RESOURCE_CPU"
 
+# Suggested names for the assistant (editable — the user can pick or type
+# their own). Shared by the setup wizard and the Settings dialog.
+AGENT_NAME_SUGGESTIONS = [
+    "Luna", "Jarvis", "Friday", "Nova", "Atlas", "Echo", "Sage", "Orion",
+]
+
 
 def _defaults() -> dict[str, Any]:
     here = Path(__file__).resolve().parent.parent / "config" / "defaults.json"
@@ -95,7 +101,7 @@ class Settings:
     # --------------------------------------------------------------- access
 
     def get(self, key: str, default: Any = None) -> Any:
-        """Dot-path lookup, e.g. ``settings.get("llm.agent_model")``."""
+        """Dot-path lookup, e.g. ``settings.get("llm.local_model")``."""
         node: Any = self._data
         for part in key.split("."):
             if not isinstance(node, dict) or part not in node:
@@ -130,16 +136,48 @@ class Settings:
         return self.get("llm.host", "http://127.0.0.1:11434")
 
     @property
-    def agent_model(self) -> str:
-        return self.get("llm.agent_model", "nexuz/qwen3.5-agent:4b")
+    def local_model(self) -> str:
+        """The local Ollama model used when offline (or cloud is disabled).
+        At least one local model is required as the offline fallback."""
+        return self.get("llm.local_model", "qwen3.5:4b")
 
     @property
-    def reasoning_model(self) -> str:
-        return self.get("llm.reasoning_model", "qwen3.5:9b")
+    def local_model_choices(self) -> list[str]:
+        return self.get("llm.local_model_choices", [
+            "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b",
+            "qwen3.5:27b", "gemma4:e2b", "gemma4:e4b", "gemma4:12b",
+            "nemotron-3-nano:4b",
+        ])
 
     @property
-    def routing_mode(self) -> str:
-        return self.get("llm.routing", "auto")
+    def use_cloud_models(self) -> bool:
+        """Whether to prefer an Ollama cloud model when online."""
+        return bool(self.get("llm.use_cloud_models", True))
+
+    @property
+    def cloud_model(self) -> str:
+        """The chosen Ollama cloud model (e.g. ``deepseek-v4-flash:cloud``)."""
+        return self.get("llm.cloud_model", "deepseek-v4-flash:cloud")
+
+    @property
+    def cloud_model_choices(self) -> list[str]:
+        return self.get("llm.cloud_model_choices", [
+            "gemma4:cloud", "gemma4:31b-cloud", "deepseek-v4-flash:cloud",
+            "glm-5.2:cloud", "glm-5.1:cloud", "minimax-m2.7:cloud",
+            "minimax-m3:cloud", "qwen3.5:cloud", "qwen3.5:397b-cloud",
+            "nemotron-3-nano:30b-cloud",
+        ])
+
+    @property
+    def agent_name(self) -> str:
+        """What the assistant is called (set during setup, changeable in
+        Settings). Used in the agent's system prompt."""
+        return self.get("general.agent_name", "Luna") or "Luna"
+
+    @property
+    def user_name(self) -> str:
+        """What the assistant should call the user (may be empty)."""
+        return self.get("general.user_name", "") or ""
 
     @property
     def whisper_model(self) -> str:

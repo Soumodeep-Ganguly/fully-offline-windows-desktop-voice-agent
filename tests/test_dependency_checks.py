@@ -26,12 +26,12 @@ def test_ollama_detection_offline(monkeypatch):
 def test_ollama_model_check_with_client(monkeypatch):
     class FakeClient:
         def model_installed(self, name):
-            return name == "nexuz/qwen3.5-agent:4b"
+            return name == "qwen3.5:4b"
 
         def model_info(self, name):
-            return {"size": 2 * 1024**3} if name == "nexuz/qwen3.5-agent:4b" else {}
+            return {"size": 2 * 1024**3} if name == "qwen3.5:4b" else {}
 
-    present = checks.check_ollama_model(FakeClient(), "nexuz/qwen3.5-agent:4b")
+    present = checks.check_ollama_model(FakeClient(), "qwen3.5:4b")
     assert present.present is True
     assert "2.0 GB" in present.version
 
@@ -65,6 +65,83 @@ def test_dependency_manager_plans(tmp_path):
     plan = manager._plan_for(checks.check_ollama())
     assert plan is not None
     assert plan.internet_required is True
+
+
+def test_dependency_manager_local_model_plan_and_size(tmp_path):
+    manager = DependencyManager(models_dir=tmp_path)
+    plan = manager._plan_for(checks.check_ollama_model(None, "qwen3.5:4b"))
+    assert plan is not None
+    assert plan.approx_size_mb == 4096
+
+    plan = manager._plan_for(checks.check_ollama_model(None, "gemma4:e4b"))
+    assert plan is not None
+    assert plan.approx_size_mb == 4096
+
+    plan = manager._plan_for(checks.check_ollama_model(None, "qwen3.5:27b"))
+    assert plan is not None
+    assert plan.approx_size_mb == 27 * 1024
+
+
+def test_dependency_manager_ignores_cloud_models(tmp_path):
+    manager = DependencyManager(models_dir=tmp_path)
+    plan = manager._plan_for(checks.check_ollama_model(None, "deepseek-v4-flash:cloud"))
+    assert plan is None
+
+
+def test_run_all_checks_cloud_mode_does_not_require_local_ollama(tmp_path):
+    from app.config import Settings
+
+    settings = Settings(path=tmp_path / "config.json")
+    statuses = checks.run_all_checks(settings, client=None,
+                                     cloud_model="deepseek-v4-flash:cloud")
+    ollama = [s for s in statuses if s.name == "Ollama"]
+    assert ollama and ollama[0].present is True
+    # The local server must not appear as a required missing dependency.
+    missing = checks.missing_statuses(statuses)
+    assert all(s.name != "Ollama" for s in missing)
+    # The cloud model itself is reported as satisfied.
+    assert any(s.name.startswith("Cloud model") and s.present for s in statuses)
+
+
+def test_check_ollama_cloud_signin_status():
+    class FakeProbe:
+        def __init__(self, status):
+            self._status = status
+
+        def probe_cloud(self, model):
+            return self._status
+
+    ok = checks.check_ollama_cloud(FakeProbe("ok"), "deepseek-v4-flash:cloud")
+    assert ok.present is True
+    assert "signed in" in ok.message.lower()
+
+    unauth = checks.check_ollama_cloud(FakeProbe("unauthorized"), "deepseek-v4-flash:cloud")
+    assert unauth.present is False
+    assert "signin" in unauth.message.lower()
+
+    err = checks.check_ollama_cloud(FakeProbe("error"), "deepseek-v4-flash:cloud")
+    assert err.present is False
+
+
+def test_run_all_checks_reports_cloud_signin(tmp_path):
+    from app.config import Settings
+
+    class SignedOutClient:
+        def probe_cloud(self, model):
+            return "unauthorized"
+
+        def model_installed(self, name):
+            return False
+
+        def model_info(self, name):
+            return {}
+
+    settings = Settings(path=tmp_path / "config.json")
+    statuses = checks.run_all_checks(settings, client=SignedOutClient(),
+                                     cloud_model="deepseek-v4-flash:cloud")
+    cloud = [s for s in statuses if s.name.startswith("Cloud model")]
+    assert cloud and cloud[0].present is False
+    assert "signin" in cloud[0].message.lower()
 
 
 def test_category_values():

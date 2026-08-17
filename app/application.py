@@ -38,7 +38,7 @@ from ollama.model_router import ModelRouter
 from ollama.resource_manager import LLMResourceManager
 from response.processor import ResponseProcessor
 from setup.dependency_manager import DependencyManager
-from setup.dependency_checks import missing_statuses, DependencyStatus
+from setup.dependency_checks import VOICE_INPUT, missing_statuses, DependencyStatus
 from tools.permissions import PermissionLevel
 from tools.registry import ToolContext, ToolRegistry
 from ui.floating_widget import FloatingWidget
@@ -49,7 +49,7 @@ from ui.styles import APP_QSS
 from ui.system_tray import SystemTray
 from utils.logging import get_logger, setup_logging
 from utils.platform import ensure_directories, is_windows
-from utils.system import ResourceMonitor
+from utils.system import ResourceMonitor, has_internet
 
 log = get_logger("application")
 
@@ -104,6 +104,10 @@ class VoiceAgentApplication(QApplication):
     def __init__(self, argv, background: bool = False, show_logs: bool = False) -> None:
         super().__init__(argv)
         self.setApplicationName("LocalVoiceAgent")
+        # The floating widget is a Qt.Tool window (not a "primary" window), so
+        # without this the app quits when a dialog like Settings — the last
+        # primary window — is closed, taking the floating widget down with it.
+        self.setQuitOnLastWindowClosed(False)
         self.background = background
         self.show_logs = show_logs
         self._shutting_down = False
@@ -122,13 +126,21 @@ class VoiceAgentApplication(QApplication):
         self.db = Database(self.dirs["data"] / "localvoiceagent.db")
         self.memory = MemoryManager(self.db)
 
+        # Cloud vs local models: when cloud models are enabled and the machine
+        # is online, the chosen Ollama cloud model is used so no multi-GB
+        # local model install is required. Offline (or cloud disabled) the
+        # chosen local model is used — at least one local model is required.
+        self.cloud_model: str | None = None
+        self.effective_agent_model = self.settings.local_model
+        self.effective_reasoning_model = self.settings.local_model
+        self._refresh_cloud_models()
+
         self.client = OllamaClient(self.settings.llm_host)
         self.router = ModelRouter(
-            self.settings.agent_model, self.settings.reasoning_model,
-            self.settings.routing_mode,
+            self.effective_agent_model, self.effective_reasoning_model, "auto",
         )
         self.llm_resources = LLMResourceManager(
-            self.client, self.settings.agent_model, self.settings.reasoning_model,
+            self.client, self.effective_agent_model, self.effective_reasoning_model,
             self.settings.get("llm.keep_alive", "10m"), bus=self.bus,
         )
         self.app_resources = AppResourceManager(self.llm_resources, self.bus,
@@ -141,6 +153,7 @@ class VoiceAgentApplication(QApplication):
         self.confirm_bridge = _ConfirmationBridge(self)
         self.fail_bridge = _FailBridge(self)
         self.ui_bridge = _UiBridge(self)
+        self.bus.subscribe(TOPIC_AGENT_STATUS, self._on_agent_status_topic)
 
         self._build_tools()
         self._build_agent()
@@ -156,10 +169,13 @@ class VoiceAgentApplication(QApplication):
         self.widget = None
         self._voice_enabled = True
         self._pipeline_thread: threading.Thread | None = None
+        # Set when a cloud model request comes back 401 Unauthorized; shown
+        # as an Ollama sign-in hint in Settings until the user saves them.
+        self.cloud_auth_failed = False
 
         self.dependency_manager = DependencyManager(
             settings=self.settings, client=self.client, memory=self.memory,
-            models_dir=self.dirs["models"],
+            models_dir=self.dirs["models"], cloud_model=self.cloud_model,
         )
         self.dependency_manager.prompt_yes_no = self._prompt_dependency
         self.dependency_manager.show_progress = self._run_progress
@@ -254,6 +270,30 @@ class VoiceAgentApplication(QApplication):
         self.audio_manager.on_speech_state = self._on_speech_state
         self.audio_manager.on_error = lambda msg: self._fail("audio", msg)
 
+    # --------------------------------------------------------------- models
+
+    def _refresh_cloud_models(self) -> None:
+        """Decide the effective agent/reasoning models.
+
+        When cloud models are enabled in settings and the machine is online,
+        both slots point at the chosen Ollama cloud model (no local install
+        needed). Otherwise the configured local models are used. Kept as a
+        method so the settings dialog can re-apply the decision live.
+        """
+        self.internet_available = False
+        if self.settings.use_cloud_models:
+            self.internet_available = has_internet()
+        if self.internet_available:
+            cloud = self.settings.cloud_model
+            self.cloud_model = cloud
+            self.effective_agent_model = cloud
+            self.effective_reasoning_model = cloud
+            log.info("Internet detected — using Ollama cloud model %s", cloud)
+        else:
+            self.cloud_model = None
+            self.effective_agent_model = self.settings.local_model
+            self.effective_reasoning_model = self.settings.local_model
+
     # --------------------------------------------------------------- startup
 
     def _startup(self) -> None:
@@ -268,19 +308,39 @@ class VoiceAgentApplication(QApplication):
             log.exception("startup failed")
             self.quit()
 
+    def _voice_input_blocked(self, missing: list[DependencyStatus]) -> bool:
+        """True when the listening/transcription pipeline is unusable (no
+        microphone, no speech-to-text). Anything else — TTS, LLM models,
+        optional extras — degrades gracefully and must not disable voice."""
+        return any(
+            s.name == "Audio input" or s.category == VOICE_INPUT
+            for s in missing
+        )
+
     def _run_setup(self, statuses: list[DependencyStatus]) -> None:
         dialog = SetupCheckDialog(statuses)
         missing = missing_statuses(statuses)
         if missing:
             choice = dialog.exec()
+            if choice == SetupCheckDialog.EXIT_CODE:
+                # Exit pressed — shut the app down instead of starting it
+                # half-configured. Nothing has started yet at this point.
+                self._shutting_down = True
+                self.quit()
+                return
             if choice == 0:
-                # Skipped by user — disable voice mode with an explanation.
-                self._voice_enabled = False
-                self._notify("Setup skipped",
-                             "Some features are unavailable until dependencies are installed.")
+                # Skipped by user — start anyway with voice enabled. Only a
+                # broken mic/STT pipeline disables voice; everything else
+                # (TTS, models, optional extras) degrades gracefully.
+                if self._voice_input_blocked(missing):
+                    self._voice_enabled = False
+                    self._notify("Setup skipped",
+                                 "Microphone or speech recognition is unavailable — voice input is off.")
+                else:
+                    self._notify("Setup skipped", "Starting with available features.")
                 return
         resolved = self.dependency_manager.resolve(statuses)
-        if not resolved:
+        if not resolved and self._voice_input_blocked(missing):
             self._voice_enabled = False
 
         # First run wizard.
@@ -292,6 +352,10 @@ class VoiceAgentApplication(QApplication):
             })()
             wizard = FirstRunWizard(services)
             wizard.exec()
+            # Persist the assistant/user names chosen during setup so every
+            # later session remembers them (changeable in Settings).
+            self.settings.set("general.agent_name", wizard.agent_name)
+            self.settings.set("general.user_name", wizard.user_name)
             self.settings.set("setup.first_run_done", True)
             self.settings.save()
 
@@ -303,6 +367,7 @@ class VoiceAgentApplication(QApplication):
 
         if self.settings.get("general.show_floating_widget", True):
             self.widget = FloatingWidget(self.settings)
+            self.widget.settings_clicked.connect(self._open_settings)
             if not self.background:
                 self.widget.show()
 
@@ -358,12 +423,40 @@ class VoiceAgentApplication(QApplication):
             self.widget.setVisible(not self.widget.isVisible())
 
     def _open_settings(self) -> None:
-        dialog = SettingsDialog(self.settings, self.dependency_manager, None)
-        dialog.exec()
-        # Apply live changes.
-        self.router.set_mode(self.settings.get("llm.routing", "auto"))
-        self.llm_resources.agent_model = self.settings.agent_model
-        self.llm_resources.reasoning_model = self.settings.reasoning_model
+        # Non-modal on purpose: a modal dialog would block input to every
+        # other window, so the floating widget could not be dragged while
+        # Settings is open. Live changes are applied on the accepted signal.
+        if getattr(self, "_settings_dialog", None) is not None:
+            self._settings_dialog.raise_()
+            self._settings_dialog.activateWindow()
+            return
+        dialog = SettingsDialog(self.settings, self.dependency_manager, None,
+                                cloud_auth_failed=self.cloud_auth_failed)
+        self._settings_dialog = dialog
+        dialog.accepted.connect(self._apply_settings_changes)
+        dialog.finished.connect(self._on_settings_closed)
+        dialog.show()
+
+    def _on_settings_closed(self, _result: int) -> None:
+        self._settings_dialog = None
+
+    def _on_agent_status_topic(self, _topic: str, payload) -> None:
+        # Published from the pipeline worker thread — marshal to the UI
+        # thread before touching the tray.
+        if isinstance(payload, dict) and payload.get("status") == "cloud_unavailable":
+            self.cloud_auth_failed = True
+            self.ui_bridge.warning.emit("Cloud model unavailable", payload.get("detail", ""))
+
+    def _apply_settings_changes(self) -> None:
+        """Apply live changes after the user saves Settings."""
+        self._refresh_cloud_models()
+        self.dependency_manager.cloud_model = self.cloud_model
+        # The user may have signed in to Ollama — let the cloud model be
+        # tried again and clear the sign-in hint.
+        self.cloud_auth_failed = False
+        self.agent.reset_cloud_fallback()
+        self.llm_resources.agent_model = self.effective_agent_model
+        self.llm_resources.reasoning_model = self.effective_reasoning_model
         self.llm_resources.client = OllamaClient(self.settings.llm_host)
         self.hotkeys.reset_keys()
 

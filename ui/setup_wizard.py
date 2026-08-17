@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QProgressBar,
-    QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QProgressBar, QPushButton, QStackedWidget, QVBoxLayout,
+    QWidget,
 )
 
+from app.config import AGENT_NAME_SUGGESTIONS
 from setup.dependency_checks import DependencyStatus
 
 
@@ -15,7 +17,13 @@ from setup.dependency_checks import DependencyStatus
 
 
 class SetupCheckDialog(QDialog):
-    """Shown at every startup: lists component statuses with check marks."""
+    """Shown at every startup: lists component statuses with check marks.
+
+    Result codes: ``Accepted`` (1) = Install Missing, ``Rejected`` (0) =
+    Skip, ``EXIT_CODE`` (2) = Exit (the caller must shut the app down).
+    """
+
+    EXIT_CODE = 2
 
     def __init__(self, statuses: list[DependencyStatus], parent=None) -> None:
         super().__init__(parent)
@@ -51,8 +59,7 @@ class SetupCheckDialog(QDialog):
 
         self.btn_install.clicked.connect(self.accept)
         self.btn_skip.clicked.connect(self.reject)
-        self.btn_exit.clicked.connect(self.reject)
-        self._skipped_by_user = False
+        self.btn_exit.clicked.connect(lambda: self.done(self.EXIT_CODE))
 
     def _populate(self, statuses: list[DependencyStatus]) -> None:
         self.list.clear()
@@ -214,12 +221,58 @@ class FirstRunWizard(QDialog):
         self.stack.addWidget(page)
         self._step_titles.append(title)
 
+    def _add_name_pages(self) -> None:
+        """Ask what to call the assistant and what it should call the user.
+        Values are exposed via ``agent_name`` / ``user_name`` after the
+        wizard finishes (the caller persists them to settings)."""
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addWidget(QLabel("<b>Name your assistant</b>"))
+        label = QLabel("What should we call your local voice agent? "
+                       "Pick a suggestion like Luna, Jarvis or Friday — or "
+                       "type your own name.")
+        label.setWordWrap(True)
+        v.addWidget(label)
+        self.cmb_agent_name = QComboBox()
+        self.cmb_agent_name.setEditable(True)
+        self.cmb_agent_name.addItems(AGENT_NAME_SUGGESTIONS)
+        self.cmb_agent_name.setCurrentText("Luna")
+        v.addWidget(self.cmb_agent_name)
+        v.addStretch(1)
+        self.stack.addWidget(page)
+        self._step_titles.append("Name your assistant")
+
+        page2 = QWidget()
+        v2 = QVBoxLayout(page2)
+        v2.addWidget(QLabel("<b>What should the model call you?</b>"))
+        label2 = QLabel("Enter your name (or whatever the assistant should "
+                        "call you). Leave it blank to skip.")
+        label2.setWordWrap(True)
+        v2.addWidget(label2)
+        self.ed_user_name = QLineEdit()
+        self.ed_user_name.setPlaceholderText("e.g. Alex")
+        v2.addWidget(self.ed_user_name)
+        v2.addStretch(1)
+        self.stack.addWidget(page2)
+        self._step_titles.append("Your name")
+
+    # ------------------------------------------------------------ properties
+
+    @property
+    def agent_name(self) -> str:
+        return self.cmb_agent_name.currentText().strip() or "Luna"
+
+    @property
+    def user_name(self) -> str:
+        return self.ed_user_name.text().strip()
+
     def _build_steps(self) -> None:
         self._step_titles: list[str] = []
         self._add_page("Welcome",
                        "LocalVoiceAgent runs fully offline on this computer.\n"
                        "This wizard will set up speech recognition, text-to-speech, "
                        "the local AI models, and your voice hotkeys.")
+        self._add_name_pages()
         self._add_page("Hardware detection",
                        "This wizard detects your CPU and RAM and applies "
                        "conservative CPU-only settings automatically.")
@@ -227,8 +280,11 @@ class FirstRunWizard(QDialog):
                        "Ollama provides the local AI models. The wizard checks "
                        "that it is running on http://127.0.0.1:11434.")
         self._add_page("AI model detection",
-                       "Two models are used: nexuz/qwen3.5-agent:4b for routine "
-                       "commands and qwen3.5:9b for deeper reasoning.")
+                       "A local model (e.g. qwen3.5:4b) runs fully offline. "
+                       "When the internet is available and cloud models are "
+                       "enabled, an Ollama cloud model is used automatically "
+                       "instead — the local model stays as the offline "
+                       "fallback.")
         self._add_page("Audio device detection",
                        "Your microphone and speaker are detected so voice input "
                        "and output work.")
@@ -247,11 +303,14 @@ class FirstRunWizard(QDialog):
         self._add_page("Test microphone",
                        "The next steps let you test microphone input, speech "
                        "recognition, and voice output.")
+        self._idx_test_mic = self.stack.count() - 1
         self._add_page("Test speech recognition",
                        "Press Next to record a short sample and have it "
                        "transcribed.")
+        self._idx_test_stt = self.stack.count() - 1
         self._add_page("Test TTS",
                        "Press Next to hear the assistant speak a test sentence.")
+        self._idx_test_tts = self.stack.count() - 1
         self._add_page("Finish",
                        "You're all set. The assistant will appear as a small "
                        "floating circle. Hold CTRL+WINDOWS and speak, or press "
@@ -264,11 +323,11 @@ class FirstRunWizard(QDialog):
 
     def _next(self) -> None:
         index = self.stack.currentIndex()
-        if index == 9 and self.services.test_mic:
+        if index == self._idx_test_mic and self.services.test_mic:
             self.services.test_mic()
-        if index == 10 and self.services.test_stt:
+        if index == self._idx_test_stt and self.services.test_stt:
             self.services.test_stt()
-        if index == 11 and self.services.test_tts:
+        if index == self._idx_test_tts and self.services.test_tts:
             self.services.test_tts()
         if index < self.stack.count() - 1:
             self.stack.setCurrentIndex(index + 1)

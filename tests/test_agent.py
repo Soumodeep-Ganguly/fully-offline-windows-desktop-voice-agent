@@ -2,6 +2,7 @@ import json
 
 from app.events import EventBus
 from ollama.agent import AgentRuntime
+from ollama.client import OllamaError
 from ollama.model_router import ModelRouter
 from ollama.resource_manager import LLMResourceManager
 from response.processor import ResponseProcessor
@@ -14,7 +15,7 @@ class FakeClient:
         self.chat_calls = 0
         self.unloaded = []
         self.warmed = []
-        self.installed = {"nexuz/qwen3.5-agent:4b", "qwen3.5:9b"}
+        self.installed = {"qwen3.5:4b", "qwen3.5:9b"}
 
     def chat_stream(self, model, messages, tools=None, keep_alive=None, options=None):
         chunks = self.script[self.chat_calls]
@@ -37,7 +38,7 @@ class FakeClient:
 def make_agent(script):
     bus = EventBus()
     client = FakeClient(script)
-    resources = LLMResourceManager(client, "nexuz/qwen3.5-agent:4b", "qwen3.5:9b",
+    resources = LLMResourceManager(client, "qwen3.5:4b", "qwen3.5:9b",
                                    keep_alive="10m", bus=bus, ram_provider=lambda: 12.0)
     context = ToolContext()
     registry = ToolRegistry(context)
@@ -51,8 +52,81 @@ def make_agent(script):
             handler=lambda name, _ctx: {"success": True, "output": "opened"},
         )
     )
-    return AgentRuntime(client, ModelRouter("nexuz/qwen3.5-agent:4b", "qwen3.5:9b"),
+    return AgentRuntime(client, ModelRouter("qwen3.5:4b", "qwen3.5:9b"),
                         resources, registry, ResponseProcessor(), bus=bus)
+
+
+class FakeSettings:
+    def __init__(self, agent="Luna", user="", local_model="qwen3.5:4b"):
+        self._agent = agent
+        self._user = user
+        self._local_model = local_model
+
+    @property
+    def agent_name(self):
+        return self._agent
+
+    @property
+    def user_name(self):
+        return self._user
+
+    @property
+    def local_model(self):
+        return self._local_model
+
+    def get(self, key, default=None):
+        return default
+
+
+def test_system_prompt_uses_agent_and_user_names():
+    agent = make_agent([[]])
+    agent.settings = FakeSettings(agent="Jarvis", user="Alex")
+    prompt = agent.build_system_prompt()
+    assert "You are Jarvis" in prompt
+    assert "Alex" in prompt
+
+
+def test_system_prompt_without_user_name():
+    agent = make_agent([[]])
+    agent.settings = FakeSettings(agent="Luna", user="")
+    prompt = agent.build_system_prompt()
+    assert "You are Luna" in prompt
+    assert "user's name is" not in prompt
+
+
+def test_cloud_401_falls_back_to_local_model():
+    class AuthFailingClient(FakeClient):
+        def __init__(self, script):
+            super().__init__(script)
+            self.cloud_attempts = 0
+
+        def chat_stream(self, model, messages, tools=None, keep_alive=None, options=None):
+            if model.endswith("cloud"):
+                self.cloud_attempts += 1
+                raise OllamaError('Ollama chat error (401): {"error":"Unauthorized"}', 401)
+            return super().chat_stream(model, messages, tools=tools,
+                                       keep_alive=keep_alive, options=options)
+
+    bus = EventBus()
+    script = [[{"message": {"content": "Done."}}], [{"message": {"content": "ok"}}]]
+    client = AuthFailingClient(script)
+    resources = LLMResourceManager(client, "deepseek-v4-flash:cloud", "deepseek-v4-flash:cloud",
+                                   keep_alive="10m", bus=bus, ram_provider=lambda: 12.0)
+    registry = ToolRegistry(ToolContext())
+    agent = AgentRuntime(
+        client, ModelRouter("deepseek-v4-flash:cloud", "deepseek-v4-flash:cloud"),
+        resources, registry, ResponseProcessor(), bus=bus,
+        settings=FakeSettings(agent="Luna", user="", local_model="qwen3.5:4b"),
+    )
+
+    # First utterance: cloud 401 -> retried on the local model.
+    assert agent.run("hi") == "Done."
+    assert client.cloud_attempts == 1
+    assert agent._cloud_unavailable is True
+
+    # Second utterance: goes straight to the local model, no new 401.
+    assert agent.run("again") == "ok"
+    assert client.cloud_attempts == 1
 
 
 def test_plain_response_streams_sentences():

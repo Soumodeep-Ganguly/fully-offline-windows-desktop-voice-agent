@@ -16,8 +16,7 @@ ever leaves your computer.
 | Speech-to-text           | **Whisper** via `faster-whisper` (CTranslate2, int8 CPU — far lighter than torch)     |
 | Voice activity detection | **Silero VAD** (ONNX Runtime), ~800 ms silence = speech end                           |
 | Text-to-speech           | **Kokoro** (ONNX, CPU) — Piper as an optional fallback                                |
-| Agent LLM                | **Ollama** — `nexuz/qwen3.5-agent:4b` by default                                      |
-| Deep reasoning model     | **Ollama** — `qwen3.5:9b`, routed only when needed                                    |
+| Agent LLM                | **Ollama** — local model (e.g. `qwen3.5:4b`) offline; auto-switches to a **cloud model** (e.g. `deepseek-v4-flash:cloud`) when online |
 | Tool calling             | Registered tools only — open/close apps, clipboard, notes, memory, time, system info  |
 | Memory                   | **SQLite** (conversations, messages, memories, notes, install history)                |
 | UI                       | PySide6 floating always-on-top widget + system tray                                   |
@@ -25,8 +24,9 @@ ever leaves your computer.
 | Setup                    | Every-startup dependency + model detection with Yes/No install prompts                |
 
 **Privacy:** microphone audio, transcripts, conversations, and the database
-stay local. No telemetry, no analytics, no cloud services. The only network
-endpoint used during normal operation is `http://127.0.0.1:11434` (Ollama).
+stay local. No telemetry, no analytics. During normal operation the only
+network endpoint is the local Ollama server (`http://127.0.0.1:11434`); when
+cloud models are enabled, requests route through it to Ollama's cloud.
 
 ---
 
@@ -34,12 +34,12 @@ endpoint used during normal operation is `http://127.0.0.1:11434` (Ollama).
 
 The app auto-detects CPU/RAM and applies the `LOW_RESOURCE_CPU` profile:
 
-- sequential model residency — the 4B and 9B models are never kept loaded at
-  the same time (`keep_alive` management + unload before switching);
+- sequential model residency — only one model is kept loaded at a time
+  (`keep_alive` management + unload before switching);
 - Whisper, Ollama, and Kokoro never run concurrently;
 - conservative worker-thread limits;
-- when available RAM is critically low the router downgrades to the 4B model
-  and the user is warned — nothing is ever terminated automatically.
+- when available RAM is critically low the user is warned — nothing is ever
+  terminated automatically.
 
 ---
 
@@ -59,12 +59,14 @@ pip install -r requirements.txt
 Run the app once. The **Setup Check** runs on every startup and offers to
 install missing pieces with explicit Yes/No prompts:
 
-1. **Ollama** — download the installer, then run it, then pull the models:
+1. **Ollama** — download the installer, then run it, then pull the chosen
+   local model (the offline fallback):
    ```
-   ollama pull nexuz/qwen3.5-agent:4b
-   ollama pull qwen3.5:9b
+   ollama pull qwen3.5:4b
    ```
-   (or answer YES in the app and it will pull them for you with progress).
+   (or answer YES in the app and it will pull it for you with progress).
+   Cloud models need no install — when online the app uses them
+   automatically.
 2. **Whisper** — `Systran/faster-whisper-*` snapshot →
    `%LOCALAPPDATA%\LocalVoiceAgent\models\whisper-<size>` (loaded by path,
    never from the network).
@@ -134,15 +136,21 @@ to **red** (`ERROR`) and recover to grey.
 
 ---
 
-## Model routing (4B vs 9B)
+## Model selection (local vs cloud)
 
-`ModelRouter` (mode: `auto` / `4b_only` / `9b_only`, default `auto`):
+Settings let you pick one **local model** (the offline fallback — at least one
+is required) and one **cloud model**, both from dropdowns:
 
-- routine commands, tool commands, short questions → `nexuz/qwen3.5-agent:4b`
-- complex reasoning, multi-step plans, explicit "think deeply" requests,
-  long input → `qwen3.5:9b`
+- **Local:** `qwen3.5:0.8b` / `2b` / `4b` / `9b` / `27b`, `gemma4:e2b` / `e4b` /
+  `12b`, `nemotron-3-nano:4b`
+- **Cloud:** `gemma4:cloud`, `gemma4:31b-cloud`, `deepseek-v4-flash:cloud`,
+  `glm-5.2:cloud`, `glm-5.1:cloud`, `minimax-m2.7:cloud`, `minimax-m3:cloud`,
+  `qwen3.5:cloud`, `qwen3.5:397b-cloud`, `nemotron-3-nano:30b-cloud`
 
-`LLMResourceManager` enforces sequential residency and RAM-aware fallback.
+At startup the app detects whether the machine is online: **online** (and
+cloud models enabled) → the chosen cloud model is used; **offline** → the
+chosen local model. `LLMResourceManager` keeps a single model resident at a
+time.
 
 ---
 

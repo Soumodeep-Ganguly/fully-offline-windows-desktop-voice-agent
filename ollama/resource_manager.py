@@ -76,12 +76,16 @@ class LLMResourceManager:
             return
         with self._lock:
             other = self.reasoning_model if model == self.agent_model else self.agent_model
-            if model == self.reasoning_model and not self.safe_for_9b():
-                return  # caller should fall back to 4B
-            # Unload the other model before warming the requested one.
-            if other in self._resident:
+            # Single-model setup (agent == reasoning): there is nothing to
+            # swap — unload/rewarm churn would reload the model every run.
+            if other != model and other in self._resident:
                 self.client.unload_model(other)
                 self._resident.discard(other)
+            # The reasoning RAM floor only applies when the reasoning slot is
+            # a distinct model; the always-allowed agent model is exempt.
+            if (model == self.reasoning_model and model != self.agent_model
+                    and not self.safe_for_9b()):
+                return  # caller should fall back to 4B
             self.client.generate_with_keep_alive(model, self.keep_alive)
             self._resident.add(model)
             self._last_used[model] = time.time()
