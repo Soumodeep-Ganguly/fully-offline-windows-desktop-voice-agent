@@ -46,6 +46,7 @@
     "context_size": 4096,
     "temperature": 0.2,
     "keep_alive": "10m",
+    "timeout": 120,
     "tools_enabled": true
   },
   "hotkeys": {

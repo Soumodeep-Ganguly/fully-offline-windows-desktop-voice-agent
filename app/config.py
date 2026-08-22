@@ -155,6 +155,11 @@ class Settings:
         return bool(self.get("llm.use_cloud_models", True))
 
     @property
+    def llm_timeout(self) -> float:
+        """Read timeout in seconds for Ollama API requests."""
+        return float(self.get("llm.timeout", 120))
+
+    @property
     def cloud_model(self) -> str:
         """The chosen Ollama cloud model (e.g. ``deepseek-v4-flash:cloud``)."""
         return self.get("llm.cloud_model", "deepseek-v4-flash:cloud")

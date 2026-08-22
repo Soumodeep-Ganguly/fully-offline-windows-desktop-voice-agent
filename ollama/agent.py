@@ -160,6 +160,18 @@ class AgentRuntime:
                                 model, fallback)
                     model = fallback
                     continue
+                # Timeout errors indicate the model is too slow (likely too
+                # large for the hardware). Surface a clear, actionable
+                # message instead of a raw traceback.
+                if exc.timeout:
+                    log.warning("[TIMEOUT] %s timed out for model %s", self.client.host, model)
+                    raise OllamaError(
+                        f"The model {model} took too long to respond. "
+                        "This usually means the model is too large for your hardware. "
+                        "Try a smaller model in Settings (e.g. qwen3.5:2b or qwen3.5:4b), "
+                        "or increase the LLM timeout.",
+                        timeout=True,
+                    ) from exc
                 raise
 
             messages.append(

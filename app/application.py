@@ -135,7 +135,7 @@ class VoiceAgentApplication(QApplication):
         self.effective_reasoning_model = self.settings.local_model
         self._refresh_cloud_models()
 
-        self.client = OllamaClient(self.settings.llm_host)
+        self.client = OllamaClient(self.settings.llm_host, timeout=self.settings.llm_timeout)
         self.router = ModelRouter(
             self.effective_agent_model, self.effective_reasoning_model, "auto",
         )
@@ -457,7 +457,7 @@ class VoiceAgentApplication(QApplication):
         self.agent.reset_cloud_fallback()
         self.llm_resources.agent_model = self.effective_agent_model
         self.llm_resources.reasoning_model = self.effective_reasoning_model
-        self.llm_resources.client = OllamaClient(self.settings.llm_host)
+        self.llm_resources.client = OllamaClient(self.settings.llm_host, timeout=self.settings.llm_timeout)
         self.hotkeys.reset_keys()
 
     def _open_history(self) -> None:

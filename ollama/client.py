@@ -15,9 +15,10 @@ import requests
 class OllamaError(Exception):
     """Raised for transport or API errors. ``status`` may be None."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, timeout: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        self.timeout = timeout
 
 
 class OllamaClient:
@@ -37,6 +38,11 @@ class OllamaClient:
             resp = self.session.post(
                 self._url(path), data=json.dumps(payload), timeout=timeout or self.timeout
             )
+        except requests.exceptions.ReadTimeout as exc:
+            raise OllamaError(
+                f"Ollama timed out at {self.host} after {timeout or self.timeout}s: {exc}",
+                timeout=True,
+            ) from exc
         except requests.RequestException as exc:
             raise OllamaError(f"Ollama unreachable at {self.host}: {exc}") from exc
         if resp.status_code >= 400:
@@ -49,6 +55,11 @@ class OllamaClient:
     def _get(self, path: str, timeout: float | None = None) -> dict[str, Any]:
         try:
             resp = self.session.get(self._url(path), timeout=timeout or self.timeout)
+        except requests.exceptions.ReadTimeout as exc:
+            raise OllamaError(
+                f"Ollama timed out at {self.host} after {timeout or self.timeout}s: {exc}",
+                timeout=True,
+            ) from exc
         except requests.RequestException as exc:
             raise OllamaError(f"Ollama unreachable at {self.host}: {exc}") from exc
         if resp.status_code >= 400:
@@ -126,6 +137,11 @@ class OllamaClient:
                 timeout=timeout or self.timeout,
                 stream=True,
             )
+        except requests.exceptions.ReadTimeout as exc:
+            raise OllamaError(
+                f"Ollama timed out at {self.host} after {timeout or self.timeout}s: {exc}",
+                timeout=True,
+            ) from exc
         except requests.RequestException as exc:
             raise OllamaError(f"Ollama unreachable at {self.host}: {exc}") from exc
         if resp.status_code >= 400:
