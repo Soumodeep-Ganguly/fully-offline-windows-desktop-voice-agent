@@ -46,4 +46,21 @@ QListWidget, QTreeWidget { background: #0f172a; border: 1px solid #334155; }
 QCheckBox { color: #e2e8f0; }
 QTabWidget::pane { border: 1px solid #334155; }
 QToolTip { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
+QListWidget#settingsSidebar {
+    background: #111a2e;
+    border: none;
+    border-right: 1px solid #334155;
+    outline: none;
+    font-weight: 600;
+}
+QListWidget#settingsSidebar::item {
+    padding: 8px 10px;
+    border-radius: 6px;
+    margin: 2px 6px 2px 6px;
+}
+QListWidget#settingsSidebar::item:hover { background: #1e293b; }
+QListWidget#settingsSidebar::item:selected {
+    background: #312e52;
+    color: #ffffff;
+}
 """

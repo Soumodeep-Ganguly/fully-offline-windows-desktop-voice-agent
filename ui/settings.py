@@ -1,12 +1,12 @@
-"""Settings dialog."""
+"""Settings dialog — sections navigated from a left-hand sidebar."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QGroupBox, QLabel, QLineEdit, QSpinBox, QTabWidget,
-    QVBoxLayout, QWidget,
+    QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from app.config import AGENT_NAME_SUGGESTIONS
@@ -24,6 +24,54 @@ DEFAULT_CLOUD_MODELS = [
     "qwen3.5:cloud", "qwen3.5:397b-cloud", "nemotron-3-nano:30b-cloud",
 ]
 
+# Whisper languages: (display label, ISO code stored in config).
+# "" means auto-detect (faster-whisper treats a falsy language as None).
+STT_LANGUAGES = [
+    ("Auto-detect", ""),
+    ("English", "en"),
+    ("German", "de"),
+    ("French", "fr"),
+    ("Spanish", "es"),
+    ("Italian", "it"),
+    ("Portuguese", "pt"),
+    ("Dutch", "nl"),
+    ("Polish", "pl"),
+    ("Russian", "ru"),
+    ("Ukrainian", "uk"),
+    ("Turkish", "tr"),
+    ("Arabic", "ar"),
+    ("Hindi", "hi"),
+    ("Japanese", "ja"),
+    ("Korean", "ko"),
+    ("Chinese", "zh"),
+]
+
+# Kokoro v1.0 voices shipped in voices-v1.0.bin.
+KOKORO_VOICES = [
+    "af_heart", "af_bella", "af_nicole", "af_nova", "af_sky", "af_alloy",
+    "af_aoede", "af_jessica", "af_kore", "af_river", "af_sarah",
+    "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam", "am_michael",
+    "am_onyx", "am_puck", "am_santa",
+    "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+    "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
+]
+
+# Common Piper voice packs (medium quality unless noted).
+PIPER_VOICES = [
+    "en_US-lessac-medium", "en_US-amy-medium", "en_US-ryan-high",
+    "en_US-arctic-medium", "en_US-hfc_female-medium", "en_US-joe-medium",
+    "en_GB-alan-medium", "en_GB-alba-medium", "en_GB-northern_english_male-medium",
+    "de_DE-thorsten-medium", "es_ES-sharvard-medium", "fr_FR-siwis-medium",
+    "it_IT-riccardo-x_low", "pt_BR-faber-medium", "ru_RU-irina-medium",
+    "tr_TR-dfki-medium", "uk_UA-ukrainian_tts-medium", "zh_CN-huayan-medium",
+]
+
+# Typical Ollama endpoints.
+OLLAMA_HOSTS = [
+    "http://127.0.0.1:11434",
+    "http://localhost:11434",
+]
+
 
 class SettingsDialog(QDialog):
     def __init__(self, settings, dependency_manager=None, memory=None, parent=None,
@@ -37,8 +85,18 @@ class SettingsDialog(QDialog):
         self.resize(640, 560)
 
         layout = QVBoxLayout(self)
-        self.tabs = QTabWidget()
-        layout.addWidget(self.tabs)
+        content = QHBoxLayout()
+        layout.addLayout(content)
+
+        # Sidebar navigation: section list on the left, pages on the right.
+        self.sidebar = QListWidget()
+        self.sidebar.setObjectName("settingsSidebar")
+        self.sidebar.setFixedWidth(150)
+        self.sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.pages = QStackedWidget()
+        content.addWidget(self.sidebar)
+        content.addWidget(self.pages, 1)
+        self.sidebar.currentRowChanged.connect(self._on_section_changed)
 
         self._build_general()
         self._build_voice_input()
@@ -56,15 +114,26 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    # ------------------------------------------------------------------ tabs
+        if self.sidebar.count() > 0:
+            self.sidebar.setCurrentRow(0)
+
+    def _on_section_changed(self, row: int) -> None:
+        self.pages.setCurrentIndex(max(0, row))
+
+    # --------------------------------------------------------------- sections
+
+    def _add_page(self, title: str, page: QWidget) -> QWidget:
+        """Register an already-built page under a sidebar entry."""
+        self.pages.addWidget(page)
+        self.sidebar.addItem(title)
+        return page
 
     def _add_tab(self, title: str, fields: list) -> QWidget:
         page = QWidget()
         form = QFormLayout(page)
         for label, widget in fields:
             form.addRow(label, widget)
-        self.tabs.addTab(page, title)
-        return page
+        return self._add_page(title, page)
 
     @staticmethod
     def _fill_device_combo(combo: QComboBox, devices: list[dict], current: str | None) -> None:
@@ -127,7 +196,16 @@ class SettingsDialog(QDialog):
         self.cmb_whisper = QComboBox()
         self.cmb_whisper.addItems(list(SUPPORTED_MODELS))
         self.cmb_whisper.setCurrentText(s.get("voice_input.whisper_model", "small"))
-        self.cmb_lang = QLineEdit(s.get("voice_input.language", "en"))
+        self.cmb_lang = QComboBox()
+        for label, code in STT_LANGUAGES:
+            self.cmb_lang.addItem(label, code)
+        saved_lang = s.get("voice_input.language", "en")
+        lang_idx = self.cmb_lang.findData(saved_lang)
+        # Unknown saved codes are appended so nothing is silently lost.
+        if lang_idx < 0 and saved_lang:
+            self.cmb_lang.addItem(saved_lang, saved_lang)
+            lang_idx = self.cmb_lang.count() - 1
+        self.cmb_lang.setCurrentIndex(max(0, lang_idx))
         self.spin_threads = QSpinBox()
         self.spin_threads.setRange(0, 16)
         self.spin_threads.setValue(int(s.get("voice_input.cpu_threads", 0)))
@@ -151,6 +229,7 @@ class SettingsDialog(QDialog):
             ("STT engine", self.cmb_stt),
             ("Whisper model", self.cmb_whisper),
             ("Language", self.cmb_lang),
+
             ("CPU threads (0=auto)", self.spin_threads),
             ("VAD sensitivity", self.spin_sensitivity),
             ("Silence duration (s)", self.spin_silence),
@@ -166,8 +245,14 @@ class SettingsDialog(QDialog):
         self.cmb_tts = QComboBox()
         self.cmb_tts.addItems(["kokoro", "piper"])
         self.cmb_tts.setCurrentText(s.get("voice_output.tts_engine", "kokoro"))
-        self.cmb_kokoro_voice = QLineEdit(s.get("voice_output.kokoro_voice", "af_heart"))
-        self.cmb_piper_voice = QLineEdit(s.get("voice_output.piper_voice", "en_US-lessac-medium"))
+        self.cmb_kokoro_voice = QComboBox()
+        self.cmb_kokoro_voice.addItems(KOKORO_VOICES)
+        self._select_current(self.cmb_kokoro_voice,
+                             s.get("voice_output.kokoro_voice", "af_heart"))
+        self.cmb_piper_voice = QComboBox()
+        self.cmb_piper_voice.addItems(PIPER_VOICES)
+        self._select_current(self.cmb_piper_voice,
+                             s.get("voice_output.piper_voice", "en_US-lessac-medium"))
         self.spin_speed = QDoubleSpinBox()
         self.spin_speed.setRange(0.5, 2.0)
         self.spin_speed.setSingleStep(0.1)
@@ -187,7 +272,12 @@ class SettingsDialog(QDialog):
 
     def _build_llm(self) -> None:
         s = self.settings
-        self.cmb_host = QLineEdit(s.get("llm.host", "http://127.0.0.1:11434"))
+        self.cmb_host = QComboBox()
+        self.cmb_host.addItems(OLLAMA_HOSTS)
+        # A saved custom host (e.g. another machine on the LAN) is appended
+        # so it stays selectable.
+        self._select_current(self.cmb_host,
+                             s.get("llm.host", "http://127.0.0.1:11434"))
         self.cmb_local = QComboBox()
         self.cmb_local.addItems(s.get("llm.local_model_choices", DEFAULT_LOCAL_MODELS))
         self._select_current(self.cmb_local, s.get("llm.local_model", "qwen3.5:4b"))
@@ -283,7 +373,7 @@ class SettingsDialog(QDialog):
         self.lbl_status = QLabel("Run a check to see current status.")
         layout.addWidget(self.lbl_status)
         layout.addStretch(1)
-        self.tabs.addTab(page, "Dependencies")
+        self._add_page("Dependencies", page)
 
     # ------------------------------------------------------------------ save
 
@@ -301,7 +391,7 @@ class SettingsDialog(QDialog):
                 "microphone": self.cmb_mic.currentText() if self.cmb_mic.currentText() != "Default" else None,
                 "stt_engine": self.cmb_stt.currentText(),
                 "whisper_model": self.cmb_whisper.currentText(),
-                "language": self.cmb_lang.text(),
+                "language": self.cmb_lang.currentData(),
                 "cpu_threads": self.spin_threads.value(),
                 "vad_sensitivity": self.spin_sensitivity.value(),
                 "silence_duration": self.spin_silence.value(),
@@ -311,13 +401,13 @@ class SettingsDialog(QDialog):
             "voice_output": {
                 "speaker": self.cmb_speaker.currentText() if self.cmb_speaker.currentText() != "Default" else None,
                 "tts_engine": self.cmb_tts.currentText(),
-                "kokoro_voice": self.cmb_kokoro_voice.text(),
-                "piper_voice": self.cmb_piper_voice.text(),
+                "kokoro_voice": self.cmb_kokoro_voice.currentText(),
+                "piper_voice": self.cmb_piper_voice.currentText(),
                 "speed": self.spin_speed.value(),
                 "volume": self.spin_volume.value(),
             },
             "llm": {
-                "host": self.cmb_host.text(),
+                "host": self.cmb_host.currentText(),
                 "local_model": self.cmb_local.currentText(),
                 "cloud_model": self.cmb_cloud.currentText(),
                 "use_cloud_models": self.chk_cloud.isChecked(),
