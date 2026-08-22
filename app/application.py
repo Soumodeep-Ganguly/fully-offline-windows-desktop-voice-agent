@@ -432,9 +432,10 @@ class VoiceAgentApplication(QApplication):
 
                 self.character = CharacterWidget(self.settings, island=self.widget)
                 self.widget.position_changed.connect(self.character.follow_island)
-                self.widget.hidden_by_user.connect(self.character.hide)
                 if not self.background:
                     self.character.show()
+            self.widget.close_clicked.connect(self._exit)
+            self.widget.auto_listen_requested.connect(self._on_auto_listen)
 
         self.hotkeys.start()
         self.app_resources.start()
@@ -491,6 +492,14 @@ class VoiceAgentApplication(QApplication):
                 self.character.follow_island(self.widget.pos())
             if self.character:
                 self.character.setVisible(visible)
+
+    def _on_auto_listen(self) -> None:
+        """Double-click on the island: start continuous auto-stop listening
+        (voice input must be enabled; any speech in progress is cut off)."""
+        if not self._voice_enabled:
+            return
+        self._interrupt_speech()
+        self._start_listening("auto_stop")
 
     def _open_settings(self) -> None:
         # Non-modal on purpose: a modal dialog would block input to every

@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QCursor, QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 from ui.styles import STATE_COLORS
@@ -30,21 +30,24 @@ PILL_W = 40
 PILL_H = 20
 PILL_RADIUS = 10
 GEAR_SIZE = 16
+CLOSE_SIZE = 16
 
-WIDGET_W = 64
+WIDGET_W = 82
 WIDGET_H = 24
 
 # The pill sits centered while idle, then slides left to make room for the
-# gear that fades in on hover.
-PILL_X_IDLE = (WIDGET_W - PILL_W) / 2  # 12
+# gear and close buttons that fade in on hover.
+PILL_X_IDLE = (WIDGET_W - PILL_W) / 2  # 21
 PILL_X_HOVER = 2
-GEAR_X = WIDGET_W - GEAR_SIZE - 2      # 46
+GEAR_X = 44
+CLOSE_X = GEAR_X + GEAR_SIZE + 2       # 62
 
 
 class FloatingWidget(QWidget):
     settings_clicked = Signal()
+    close_clicked = Signal()            # quit the whole program
+    auto_listen_requested = Signal()    # double-click: continuous auto-stop listening
     position_changed = Signal(object)   # QPoint — while dragging / on release
-    hidden_by_user = Signal()           # double-click hide
 
     def __init__(self, settings=None) -> None:
         super().__init__(None, Qt.WindowType.FramelessWindowHint
@@ -92,15 +95,29 @@ class FloatingWidget(QWidget):
         self.update()
 
     def leaveEvent(self, event) -> None:
-        self._hovered = False
-        self.update()
+        # Don't trust leave events blindly (overlapping translucent windows
+        # and quick cursor crossings can fire them spuriously). Re-check the
+        # real cursor position after a short grace period before hiding the
+        # buttons — otherwise they can vanish mid-approach.
+        QTimer.singleShot(250, self._refresh_hover)
+
+    def _refresh_hover(self) -> None:
+        under = self.rect().contains(self.mapFromGlobal(QCursor.pos()))
+        if under != self._hovered:
+            self._hovered = under
+            self.update()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            if self._hovered and self._gear_rect().contains(event.position()):
-                self.settings_clicked.emit()
-                event.accept()
-                return
+            if self._hovered:
+                if self._close_rect().contains(event.position()):
+                    self.close_clicked.emit()
+                    event.accept()
+                    return
+                if self._gear_rect().contains(event.position()):
+                    self.settings_clicked.emit()
+                    event.accept()
+                    return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
 
@@ -118,8 +135,9 @@ class FloatingWidget(QWidget):
             event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        self.hidden_by_user.emit()
-        self.hide()
+        # Double-click no longer hides the island — it starts continuous
+        # auto-stop listening (the app wires this signal).
+        self.auto_listen_requested.emit()
 
     # ------------------------------------------------------------ animation
 
@@ -139,6 +157,10 @@ class FloatingWidget(QWidget):
     def _gear_rect(self) -> QRectF:
         y = (WIDGET_H - GEAR_SIZE) / 2
         return QRectF(GEAR_X, y, GEAR_SIZE, GEAR_SIZE)
+
+    def _close_rect(self) -> QRectF:
+        y = (WIDGET_H - CLOSE_SIZE) / 2
+        return QRectF(CLOSE_X, y, CLOSE_SIZE, CLOSE_SIZE)
 
     # ----------------------------------------------------------------- paint
 
@@ -161,14 +183,18 @@ class FloatingWidget(QWidget):
 
             self._draw_glyph(painter, pill)
 
-            # Gear — kept inside the same widget rect so it never vanishes
-            # while the cursor moves toward it.
+            # Gear + close — kept inside the same widget rect so they never
+            # vanish while the cursor moves toward them.
             if self._reveal > 0.02:
-                gear = self._gear_rect()
-                gear.moveLeft(gear.left() + (1.0 - self._reveal) * 10.0)
+                slide = (1.0 - self._reveal) * 10.0
                 painter.save()
                 painter.setOpacity(self._reveal)
+                gear = self._gear_rect()
+                gear.moveLeft(gear.left() + slide)
                 self._draw_gear(painter, gear)
+                close_btn = self._close_rect()
+                close_btn.moveLeft(close_btn.left() + slide)
+                self._draw_close(painter, close_btn)
                 painter.restore()
         finally:
             painter.end()
@@ -242,3 +268,14 @@ class FloatingWidget(QWidget):
         painter.drawEllipse(center, 5.0, 5.0)
         painter.setBrush(QColor("#0f172a"))
         painter.drawEllipse(center, 2.2, 2.2)
+
+    def _draw_close(self, painter: QPainter, rect: QRectF) -> None:
+        center = rect.center()
+        pen = QPen(QColor("#e2e8f0"), 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        r = 4.6
+        painter.drawLine(QPointF(center.x() - r, center.y() - r),
+                         QPointF(center.x() + r, center.y() + r))
+        painter.drawLine(QPointF(center.x() - r, center.y() + r),
+                         QPointF(center.x() + r, center.y() - r))

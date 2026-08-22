@@ -126,6 +126,9 @@ class CharacterWidget(QWidget):
         self.animator = CharacterAnimator()
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # Purely decorative: it must never steal hover/clicks — especially
+        # from the island's gear/close buttons it may visually overlap.
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         scale = self._scale()
         self.setFixedSize(int(CHAR_W * scale), int(CHAR_H * scale))
 

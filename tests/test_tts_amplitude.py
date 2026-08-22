@@ -78,4 +78,4 @@ def test_character_config_defaults(tmp_path):
     settings = Settings(path=tmp_path / "config.json")
     assert settings.get("character.enabled") is True
     assert settings.get("character.scale") == 1.0
-    assert settings.get("character.offset") == [0, -180]
+    assert settings.get("character.offset") == [0, -200]
