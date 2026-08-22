@@ -9,6 +9,11 @@
     "agent_name": "Luna",
     "user_name": ""
   },
+  "character": {
+    "enabled": true,
+    "scale": 1.0,
+    "offset": [0, -180]
+  },
   "voice_input": {
     "microphone": null,
     "stt_engine": "whisper",

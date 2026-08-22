@@ -20,6 +20,7 @@ TOPIC_LLM_CHUNK = "llm_chunk"         # payload: {"text": str}
 TOPIC_AGENT_STATUS = "agent_status"   # payload: {"status": str, "detail": str}
 TOPIC_TTS_STARTED = "tts_started"     # payload: {"text": str}
 TOPIC_TTS_STOPPED = "tts_stopped"     # payload: {}
+TOPIC_TTS_AMPLITUDE = "tts_amplitude"  # payload: {"level": float 0..1 RMS}
 TOPIC_ERROR = "error"                 # payload: {"component": str, "message": str}
 TOPIC_RESOURCE = "resource"           # payload: ResourceSnapshot
 TOPIC_MODEL_STATE = "model_state"     # payload: {"current_model": str, "resident": [..]}

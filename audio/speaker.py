@@ -21,6 +21,9 @@ class Speaker:
         self._thread: threading.Thread | None = None
         self._stream = None
         self._playing = threading.Event()
+        # Optional callback invoked with per-chunk RMS (float 0..~1) while
+        # audio is actually being consumed — used for character lip sync.
+        self.on_amplitude: callable | None = None
 
     def list_devices(self) -> list[dict]:
         try:
@@ -59,6 +62,15 @@ class Speaker:
         self._thread = threading.Thread(target=self._run, name="speaker", daemon=True)
         self._thread.start()
 
+    def _emit_amplitude(self, chunk: np.ndarray) -> None:
+        if self.on_amplitude is None or len(chunk) == 0:
+            return
+        try:
+            rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
+            self.on_amplitude(min(1.0, rms))
+        except Exception:
+            pass
+
     def _run(self) -> None:
         import sounddevice as sd  # type: ignore
 
@@ -72,9 +84,17 @@ class Speaker:
                 break
             try:
                 self._playing.set()
+                # Written in chunks so playback progress paces the amplitude
+                # callbacks (a single write would give no timing feedback).
+                chunk_size = max(1, rate // 10)
                 with sd.OutputStream(samplerate=rate, channels=1, dtype="float32",
                                      device=idx) as stream:
-                    stream.write(audio)
+                    for start in range(0, len(audio), chunk_size):
+                        if self._stop_event.is_set():
+                            break
+                        chunk = audio[start:start + chunk_size]
+                        stream.write(chunk)
+                        self._emit_amplitude(chunk)
             except Exception:
                 pass
             finally:

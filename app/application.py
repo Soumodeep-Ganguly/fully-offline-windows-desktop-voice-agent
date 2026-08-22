@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.events import (
     EventBus, TOPIC_AGENT_STATUS, TOPIC_ERROR, TOPIC_STATE, TOPIC_TRANSCRIPT,
-    TOPIC_TTS_STARTED, TOPIC_TTS_STOPPED,
+    TOPIC_TTS_AMPLITUDE, TOPIC_TTS_STARTED, TOPIC_TTS_STOPPED,
 )
 from app.resource_manager import AppResourceManager
 from app.state_machine import (
@@ -60,11 +61,17 @@ class _UiBridge(QObject):
 
     stateChanged = Signal(str)
     warning = Signal(str, str)
+    amplitudeChanged = Signal(float)
+    internetOnline = Signal()
 
     def __init__(self, app, parent=None) -> None:
         super().__init__(parent)
         self.stateChanged.connect(app._on_state_ui, Qt.ConnectionType.QueuedConnection)
         self.warning.connect(app._on_warning_ui, Qt.ConnectionType.QueuedConnection)
+        self.amplitudeChanged.connect(app._on_amplitude_ui,
+                                      Qt.ConnectionType.QueuedConnection)
+        self.internetOnline.connect(app._on_online_ui,
+                                    Qt.ConnectionType.QueuedConnection)
 
 
 class _FailBridge(QObject):
@@ -134,6 +141,11 @@ class VoiceAgentApplication(QApplication):
         self.effective_agent_model = self.settings.local_model
         self.effective_reasoning_model = self.settings.local_model
         self._refresh_cloud_models()
+        # Startup detection can lose the race against a slow Wi-Fi
+        # association — keep probing in the background and switch to the
+        # cloud model live once connectivity appears.
+        self._net_check_stop = threading.Event()
+        self._schedule_online_recheck()
 
         self.client = OllamaClient(self.settings.llm_host, timeout=self.settings.llm_timeout)
         self.router = ModelRouter(
@@ -154,6 +166,9 @@ class VoiceAgentApplication(QApplication):
         self.fail_bridge = _FailBridge(self)
         self.ui_bridge = _UiBridge(self)
         self.bus.subscribe(TOPIC_AGENT_STATUS, self._on_agent_status_topic)
+        # Amplitude events come from the speaker worker thread — marshal to
+        # the UI thread for the character's lip sync.
+        self.bus.subscribe(TOPIC_TTS_AMPLITUDE, self._on_tts_amplitude_topic)
 
         self._build_tools()
         self._build_agent()
@@ -167,6 +182,7 @@ class VoiceAgentApplication(QApplication):
         # UI.
         self.tray = None
         self.widget = None
+        self.character = None
         self._voice_enabled = True
         self._pipeline_thread: threading.Thread | None = None
         # Set when a cloud model request comes back 401 Unauthorized; shown
@@ -258,6 +274,8 @@ class VoiceAgentApplication(QApplication):
         self.tts_manager.on_state = lambda playing: (
             self.bus.publish(TOPIC_TTS_STARTED if playing else TOPIC_TTS_STOPPED)
         )
+        self.tts_manager.on_amplitude = lambda level: self.bus.publish(
+            TOPIC_TTS_AMPLITUDE, {"level": float(level)})
 
         self.audio_manager = AudioManager(
             microphone=mic,
@@ -293,6 +311,45 @@ class VoiceAgentApplication(QApplication):
             self.cloud_model = None
             self.effective_agent_model = self.settings.local_model
             self.effective_reasoning_model = self.settings.local_model
+
+    def _schedule_online_recheck(self) -> None:
+        """When cloud models are enabled but startup detection found no
+        internet, keep probing in a daemon thread (every 2 s for ~60 s).
+        Fires ``internetOnline`` on the UI thread once connectivity shows
+        up so the cloud model is applied without a restart."""
+        if not getattr(self.settings, "use_cloud_models", False):
+            return
+
+        def worker() -> None:
+            deadline = time.time() + 60.0
+            while time.time() < deadline:
+                if self._net_check_stop.wait(2.0):
+                    return
+                if has_internet(timeout=2.0):
+                    self.ui_bridge.internetOnline.emit()
+                    return
+
+        threading.Thread(target=worker, name="net-recheck", daemon=True).start()
+
+    def _on_online_ui(self) -> None:
+        # Runs on the Qt thread. Re-decide cloud vs local and apply it live,
+        # mirroring what saving Settings does.
+        if self._shutting_down or not self.settings.use_cloud_models:
+            return
+        was_cloud = bool(self.cloud_model)
+        self._refresh_cloud_models()
+        if not self.internet_available:
+            return  # probe raced back offline — the worker keeps trying
+        if was_cloud:
+            return
+        self.llm_resources.agent_model = self.effective_agent_model
+        self.llm_resources.reasoning_model = self.effective_reasoning_model
+        self.dependency_manager.cloud_model = self.cloud_model
+        self.agent.reset_cloud_fallback()
+        log.info("Internet detected after startup — switched to cloud model %s",
+                 self.cloud_model)
+        self._notify("Cloud models enabled",
+                     f"Internet detected — using {self.cloud_model}.")
 
     # --------------------------------------------------------------- startup
 
@@ -370,6 +427,14 @@ class VoiceAgentApplication(QApplication):
             self.widget.settings_clicked.connect(self._open_settings)
             if not self.background:
                 self.widget.show()
+            if self.settings.get("character.enabled", True):
+                from ui.character_widget import CharacterWidget
+
+                self.character = CharacterWidget(self.settings, island=self.widget)
+                self.widget.position_changed.connect(self.character.follow_island)
+                self.widget.hidden_by_user.connect(self.character.hide)
+                if not self.background:
+                    self.character.show()
 
         self.hotkeys.start()
         self.app_resources.start()
@@ -420,7 +485,12 @@ class VoiceAgentApplication(QApplication):
 
     def _toggle_widget(self) -> None:
         if self.widget:
-            self.widget.setVisible(not self.widget.isVisible())
+            visible = not self.widget.isVisible()
+            self.widget.setVisible(visible)
+            if self.character and visible:
+                self.character.follow_island(self.widget.pos())
+            if self.character:
+                self.character.setVisible(visible)
 
     def _open_settings(self) -> None:
         # Non-modal on purpose: a modal dialog would block input to every
@@ -490,6 +560,7 @@ class VoiceAgentApplication(QApplication):
 
     def _exit(self) -> None:
         self._shutting_down = True
+        self._net_check_stop.set()
         self.hotkeys.stop()
         self.app_resources.stop()
         self._stop_current_flow()
@@ -626,8 +697,23 @@ class VoiceAgentApplication(QApplication):
     def _on_state_ui(self, new: str) -> None:
         if self.widget:
             self.widget.set_state(new)
+        if self.character:
+            self.character.set_state(new)
         if new == SPEAKING:
             self.bus.publish(TOPIC_TTS_STARTED)
+
+    def _on_tts_amplitude_topic(self, _topic: str, payload) -> None:
+        # Speaker worker thread — marshal to the UI thread.
+        if isinstance(payload, dict) and self.character is not None:
+            try:
+                level = float(payload.get("level", 0.0))
+            except (TypeError, ValueError):
+                return
+            self.ui_bridge.amplitudeChanged.emit(level)
+
+    def _on_amplitude_ui(self, level: float) -> None:
+        if self.character:
+            self.character.set_mouth_level(level)
 
     # -------------------------------------------------------------- testing
 

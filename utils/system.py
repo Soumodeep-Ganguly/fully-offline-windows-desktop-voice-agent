@@ -83,20 +83,41 @@ def detect_hardware() -> HardwareInfo:
     return info
 
 
-def has_internet(timeout: float = 3.0) -> bool:
+_INTERNET_PROBES = (
+    "https://ollama.com",
+    "https://cloudflare.com/cdn-cgi/trace",
+    "https://www.google.com/generate_204",
+)
+
+
+def has_internet(timeout: float = 3.0, endpoints: tuple[str, ...] | None = None,
+                 rounds: int = 2) -> bool:
     """True when the machine can reach the internet (used at startup to
     decide whether Ollama cloud models can be used instead of local ones).
 
-    A quick HEAD-style GET with a short timeout; any HTTP status counts as
-    "online" (we only care that a route exists, not that the page is 200).
+    Probes several well-known endpoints (any HTTP response counts as
+    "online" — we only care that a route exists) and retries the full set
+    ``rounds`` times, because right after boot a single request to a single
+    host frequently fails while connectivity itself is fine.
     """
     try:
         import requests
-
-        requests.get("https://ollama.com", timeout=timeout)
-        return True
     except Exception:
         return False
+
+    probes = endpoints or _INTERNET_PROBES
+    session = requests.Session()
+    try:
+        for _ in range(max(1, rounds)):
+            for url in probes:
+                try:
+                    session.head(url, timeout=timeout, allow_redirects=True)
+                    return True
+                except Exception:
+                    continue
+        return False
+    finally:
+        session.close()
 
 
 def recommended_worker_threads(ram_total_gb: float | None = None) -> int:

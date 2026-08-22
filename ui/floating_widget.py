@@ -43,6 +43,8 @@ GEAR_X = WIDGET_W - GEAR_SIZE - 2      # 46
 
 class FloatingWidget(QWidget):
     settings_clicked = Signal()
+    position_changed = Signal(object)   # QPoint — while dragging / on release
+    hidden_by_user = Signal()           # double-click hide
 
     def __init__(self, settings=None) -> None:
         super().__init__(None, Qt.WindowType.FramelessWindowHint
@@ -105,15 +107,18 @@ class FloatingWidget(QWidget):
     def mouseMoveEvent(self, event) -> None:
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self.position_changed.emit(self.pos())
             event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
         if self._drag_offset is not None:
             self._drag_offset = None
             self.save_position()
+            self.position_changed.emit(self.pos())
             event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:
+        self.hidden_by_user.emit()
         self.hide()
 
     # ------------------------------------------------------------ animation

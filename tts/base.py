@@ -52,6 +52,16 @@ class TTSManager:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.on_state: callable | None = None  # (bool playing)
+        self.on_amplitude: callable | None = None  # (float rms 0..1)
+        # Forward the speaker's per-chunk amplitude to our callback.
+        speaker.on_amplitude = self._on_speaker_amplitude
+
+    def _on_speaker_amplitude(self, level: float) -> None:
+        if self.on_amplitude:
+            try:
+                self.on_amplitude(level)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ lifecycle
 
