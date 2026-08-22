@@ -682,6 +682,16 @@ class VoiceAgentApplication(QApplication):
 
             final = self.agent.run(transcript, on_sentence=on_sentence)
             self.memory.add_message("assistant", final)
+            # Do NOT drop to IDLE yet: sentences may still be queued or
+            # playing (first Kokoro load alone can take seconds). Stay
+            # SPEAKING until the TTS pipeline is fully drained, or bail out
+            # early if we were interrupted (hotkey / error reset the state).
+            if self.tts_manager is not None:
+                deadline = time.time() + 300.0
+                while (self.state.is_in(SPEAKING)
+                       and self.tts_manager.is_busy()
+                       and time.time() < deadline):
+                    time.sleep(0.05)
             # Flush any buffered tail already handled by agent.run.
             self._set_state(IDLE)
         except Exception as exc:  # noqa: BLE001

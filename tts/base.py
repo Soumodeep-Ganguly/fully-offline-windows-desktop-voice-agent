@@ -53,6 +53,9 @@ class TTSManager:
         self._lock = threading.Lock()
         self.on_state: callable | None = None  # (bool playing)
         self.on_amplitude: callable | None = None  # (float rms 0..1)
+        # Sentences accepted but not fully played yet — lets callers know
+        # when speaking has really finished (queue + synthesis + playback).
+        self._pending = 0
         # Forward the speaker's per-chunk amplitude to our callback.
         speaker.on_amplitude = self._on_speaker_amplitude
 
@@ -93,7 +96,13 @@ class TTSManager:
             except Exception as exc:  # noqa: BLE001 - never kill the TTS thread
                 log.error("TTS failed for %r: %s", text[:80], exc)
             finally:
+                self._pending = max(0, self._pending - 1)
                 self._notify(False)
+
+    def is_busy(self) -> bool:
+        """True while any sentence is queued, being synthesized, or still
+        audible — i.e. the agent must remain in the SPEAKING state."""
+        return self._pending > 0 or self.speaker.is_playing()
 
     def _notify(self, playing: bool) -> None:
         if self.on_state:
@@ -109,6 +118,9 @@ class TTSManager:
         if not sentence.strip():
             return
         self.start()
+        # Incremented synchronously so is_busy() is reliable the moment
+        # speak() returns (no race with the worker thread picking it up).
+        self._pending += 1
         self._queue.put(sentence)
 
     def is_speaking(self) -> bool:
@@ -123,6 +135,7 @@ class TTSManager:
                 self._queue.get_nowait()
             except queue.Empty:
                 break
+        self._pending = 0
         self._notify(False)
 
     def restart(self) -> None:

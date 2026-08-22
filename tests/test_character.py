@@ -84,3 +84,17 @@ def test_animation_clock_advances():
     before = a.t
     a.tick(0.033)
     assert a.t > before
+
+
+def test_hands_ease_toward_state_pose():
+    a = CharacterAnimator()
+    start = a.hands
+    a.set_state("LISTENING")
+    for _ in range(80):          # ~2.6 s of ticks
+        a.tick()
+    target_l, target_r = __import__("ui.character_widget",
+                                    fromlist=["HAND_POSES"]).HAND_POSES["LISTENING"]
+    # close to target after easing
+    assert abs(a.hands[1][0] - target_r[0]) < 0.02
+    assert abs(a.hands[1][1] - target_r[1]) < 0.02
+    assert a.hands != start
