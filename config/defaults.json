@@ -36,6 +36,9 @@
   },
   "llm": {
     "host": "http://127.0.0.1:11434",
+    "connectivity": "hybrid",
+    "provider": "ollama",
+    "provider_model": "",
     "local_model": "qwen3.5:4b",
     "local_model_choices": [
       "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3.5:27b",
@@ -48,6 +51,11 @@
       "glm-5.2:cloud", "glm-5.1:cloud", "minimax-m2.7:cloud", "minimax-m3:cloud",
       "qwen3.5:cloud", "qwen3.5:397b-cloud", "nemotron-3-nano:30b-cloud"
     ],
+    "api_keys": {
+      "openai": "",
+      "groq": "",
+      "openrouter": ""
+    },
     "context_size": 4096,
     "temperature": 0.2,
     "keep_alive": "10m",

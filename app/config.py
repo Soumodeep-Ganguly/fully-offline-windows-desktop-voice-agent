@@ -135,6 +135,48 @@ class Settings:
     def llm_host(self) -> str:
         return self.get("llm.host", "http://127.0.0.1:11434")
 
+    # ------------------------------------------------------------- providers
+
+    @property
+    def provider(self) -> str:
+        """Which LLM backend serves chat: "ollama", "openai", "groq" or
+        "openrouter" (see ollama/providers.py)."""
+        return self.get("llm.provider", "ollama") or "ollama"
+
+    @property
+    def connectivity_mode(self) -> str:
+        """How the agent may use the internet for models:
+        "online" (cloud/provider only), "offline" (local only), or
+        "hybrid" (cloud when online, local model as fallback)."""
+        mode = self.get("llm.connectivity", "hybrid")
+        return mode if mode in ("online", "offline", "hybrid") else "hybrid"
+
+    @property
+    def provider_model(self) -> str:
+        """The model served by a non-Ollama provider (e.g. gpt-4o-mini)."""
+        return self.get("llm.provider_model", "") or ""
+
+    def api_key(self, provider: str) -> str:
+        return str(self.get(f"llm.api_keys.{provider}", "") or "")
+
+    def set_api_key(self, provider: str, value: str) -> None:
+        self.set(f"llm.api_keys.{provider}", value.strip())
+
+    @property
+    def provider_needs_api_key(self) -> bool:
+        from ollama.providers import PROVIDERS
+
+        return bool(PROVIDERS.get(self.provider, {}).get("needs_api_key"))
+
+    @property
+    def local_model_required(self) -> bool:
+        """True when a local Ollama model must be installed: offline mode,
+        hybrid mode (it is the fallback), and any Ollama-provider setup.
+        Pure online setups never execute a local model."""
+        if self.provider == "ollama":
+            return self.connectivity_mode != "online"
+        return self.connectivity_mode == "hybrid"
+
     @property
     def local_model(self) -> str:
         """The local Ollama model used when offline (or cloud is disabled).

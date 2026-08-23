@@ -23,6 +23,15 @@ VOICE_INPUT = "voice_input"
 VOICE_OUTPUT = "voice_output"
 OPTIONAL = "optional"
 
+# Provider id -> display label (mirrors ollama/providers.py; duplicated as a
+# tiny static map so checks stay import-light and dependency-free).
+PROVIDER_LABELS = {
+    "ollama": "Ollama",
+    "openai": "OpenAI",
+    "groq": "Groq",
+    "openrouter": "OpenRouter",
+}
+
 
 @dataclass
 class DependencyStatus:
@@ -331,9 +340,14 @@ def check_requests() -> DependencyStatus:
 def run_all_checks(settings=None, client=None, cloud_model: str | None = None) -> list[DependencyStatus]:
     """Run every startup check and return statuses.
 
-    ``cloud_model`` (e.g. ``"deepseek-v4-flash:cloud"``) marks the local
-    agent/reasoning model checks as satisfied — the model runs on Ollama's
-    cloud, so no local model download is required.
+    Rows are filtered by the chosen setup (``settings.llm.provider`` and
+    ``settings.llm.connectivity``):
+
+    * a non-Ollama provider (OpenAI/Groq/OpenRouter) needs no local Ollama
+      server or local model — both rows report as satisfied;
+    * "online" mode with the Ollama provider needs no local model either;
+    * the cloud-model probe only runs when a cloud model is actually in
+      play (hybrid/online with the Ollama provider).
     """
     checks: list[Callable[[], DependencyStatus]] = [
         check_python, check_sqlite, check_pyside6, check_requests,
@@ -357,6 +371,27 @@ def run_all_checks(settings=None, client=None, cloud_model: str | None = None) -
     results.append(check_silero_model(models_dir))
     results.append(check_kokoro(models_dir))
 
+    provider = settings.provider if settings is not None else "ollama"
+    mode = settings.connectivity_mode if settings is not None else "hybrid"
+    local_required = settings.local_model_required if settings is not None else True
+
+    if provider != "ollama":
+        # A hosted OpenAI-compatible provider serves chat; the local Ollama
+        # server/model are simply not part of this setup.
+        label = PROVIDER_LABELS.get(provider, provider)
+        results.append(DependencyStatus(
+            name="Ollama", category=AI_CORE, present=True, version="",
+            message=f"Not required — using {label}",
+            installable=False,
+        ))
+        results.append(DependencyStatus(
+            name=settings.local_model if settings else "qwen3.5:4b",
+            category=AI_CORE, present=True, version="",
+            message=f"Not required — using {label}",
+            installable=False,
+        ))
+        return results
+
     if cloud_model:
         # Cloud mode active — the local Ollama server is not required: the
         # chosen cloud model is served by Ollama's cloud. Keep the row
@@ -371,14 +406,22 @@ def run_all_checks(settings=None, client=None, cloud_model: str | None = None) -
     else:
         results.append(check_ollama())
 
-    # The chosen local model is always required — it is the offline fallback
-    # (at least one local model must be present). When a cloud model is
-    # active it is reported as satisfied on top of that.
-    if client is not None:
+    # The chosen local model is required whenever it can actually be used:
+    # offline mode and hybrid mode (fallback). Pure online mode never runs
+    # it, so no download is demanded.
+    if not local_required:
+        results.append(DependencyStatus(
+            name=settings.local_model if settings else "qwen3.5:4b",
+            category=AI_CORE, present=True, version="",
+            message="Not required — online mode uses the cloud model",
+            installable=False,
+        ))
+    elif client is not None:
         local = settings.local_model if settings else "qwen3.5:4b"
         results.append(check_ollama_model(client, local, required=True))
     else:
-        results.append(check_ollama_model(None, "qwen3.5:4b"))
+        results.append(check_ollama_model(
+            None, settings.local_model if settings else "qwen3.5:4b"))
 
     if cloud_model:
         # Cloud mode active — verify the user is signed in and the model is

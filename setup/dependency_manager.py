@@ -76,6 +76,10 @@ class DependencyManager:
         self.prompt_yes_no: Callable[[str, str, str, bool], bool] | None = None
         self.show_progress: Callable[[str, Callable], None] | None = None
         self.on_status_update: Callable[[list[DependencyStatus]], None] | None = None
+        # True while the first-run wizard drives setup: the user already
+        # opted into installing the full local stack, so asking Yes/No for
+        # every component would only repeat the decision they just made.
+        self.auto_approve = False
 
         self._skip_this_startup: set[str] = set()
         self._lock = threading.Lock()
@@ -92,6 +96,8 @@ class DependencyManager:
 
     def _ask(self, name: str, purpose: str, category: str, internet: bool,
              optional: bool, approx_mb: float | None) -> bool:
+        if self.auto_approve:
+            return True
         if name in self._skip_this_startup:
             return False
         if self.prompt_yes_no is None:

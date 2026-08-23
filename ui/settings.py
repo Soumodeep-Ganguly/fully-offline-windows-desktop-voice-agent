@@ -272,6 +272,24 @@ class SettingsDialog(QDialog):
 
     def _build_llm(self) -> None:
         s = self.settings
+        self.cmb_connectivity = QComboBox()
+        self.cmb_connectivity.addItem("Hybrid — cloud when online", "hybrid")
+        self.cmb_connectivity.addItem("Fully online", "online")
+        self.cmb_connectivity.addItem("Fully offline", "offline")
+        cur = s.get("llm.connectivity", "hybrid")
+        idx = self.cmb_connectivity.findData(cur)
+        self.cmb_connectivity.setCurrentIndex(max(0, idx))
+
+        from ollama.providers import PROVIDERS
+
+        self.cmb_llm_provider = QComboBox()
+        for pid, meta in PROVIDERS.items():
+            self.cmb_llm_provider.addItem(meta["label"], pid)
+        prov_idx = self.cmb_llm_provider.findData(s.get("llm.provider", "ollama"))
+        self.cmb_llm_provider.setCurrentIndex(max(0, prov_idx))
+        self.cmb_llm_provider.currentIndexChanged.connect(self._on_llm_provider_changed)
+
+        # Host / local / cloud rows (Ollama family).
         self.cmb_host = QComboBox()
         self.cmb_host.addItems(OLLAMA_HOSTS)
         # A saved custom host (e.g. another machine on the LAN) is appended
@@ -285,6 +303,17 @@ class SettingsDialog(QDialog):
         self.cmb_cloud.addItems(s.get("llm.cloud_model_choices", DEFAULT_CLOUD_MODELS))
         self._select_current(self.cmb_cloud,
                              s.get("llm.cloud_model", "deepseek-v4-flash:cloud"))
+
+        # Hosted provider rows.
+        self.ed_provider_model = QLineEdit(
+            s.get("llm.provider_model", "") or
+            (PROVIDERS.get(s.get("llm.provider", "ollama"), {}).get("models") or [""])[0])
+        self.ed_provider_key = QLineEdit()
+        self.ed_provider_key.setEchoMode(QLineEdit.EchoMode.Password)
+        saved_prov = s.get("llm.provider", "ollama")
+        if saved_prov != "ollama":
+            self.ed_provider_key.setText(s.api_key(saved_prov))
+
         self.spin_ctx = QSpinBox()
         self.spin_ctx.setRange(1024, 32768)
         self.spin_ctx.setValue(int(s.get("llm.context_size", 4096)))
@@ -294,17 +323,33 @@ class SettingsDialog(QDialog):
         self.spin_temp.setValue(float(s.get("llm.temperature", 0.2)))
         self.chk_tools = QCheckBox()
         self.chk_tools.setChecked(bool(s.get("llm.tools_enabled", True)))
-        self.chk_cloud = QCheckBox()
-        self.chk_cloud.setChecked(bool(s.get("llm.use_cloud_models", True)))
-        self._add_tab("LLM", [
-            ("Ollama host", self.cmb_host),
-            ("Local model (offline)", self.cmb_local),
-            ("Cloud model (online)", self.cmb_cloud),
-            ("Use cloud model when online", self.chk_cloud),
-            ("Context size", self.spin_ctx),
-            ("Temperature", self.spin_temp),
-            ("Tools enabled", self.chk_tools),
-        ])
+
+        page = QWidget()
+        form = QFormLayout(page)
+        form.addRow("Connection", self.cmb_connectivity)
+        form.addRow("Provider", self.cmb_llm_provider)
+        form.addRow("Provider model", self.ed_provider_model)
+        form.addRow("API key", self.ed_provider_key)
+        form.addRow("Ollama host", self.cmb_host)
+        form.addRow("Local model (offline)", self.cmb_local)
+        form.addRow("Cloud model (online)", self.cmb_cloud)
+        form.addRow("Context size", self.spin_ctx)
+        form.addRow("Temperature", self.spin_temp)
+        form.addRow("Tools enabled", self.chk_tools)
+        hint = QLabel("Hybrid uses the cloud model when online and the local "
+                      "model offline. Fully online needs no local model; "
+                      "fully offline ignores the cloud entirely.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #94a3b8;")
+        form.addRow("", hint)
+        self._add_page("LLM", page)
+
+    def _on_llm_provider_changed(self) -> None:
+        """Enable hosted-provider fields only for non-Ollama providers."""
+        provider = self.cmb_llm_provider.currentData() or "ollama"
+        hosted = provider != "ollama"
+        self.ed_provider_model.setEnabled(hosted)
+        self.ed_provider_key.setEnabled(hosted)
 
     def _build_hotkeys(self) -> None:
         s = self.settings
@@ -408,9 +453,12 @@ class SettingsDialog(QDialog):
             },
             "llm": {
                 "host": self.cmb_host.currentText(),
+                "connectivity": self.cmb_connectivity.currentData() or "hybrid",
+                "provider": self.cmb_llm_provider.currentData() or "ollama",
+                "provider_model": self.ed_provider_model.text().strip(),
                 "local_model": self.cmb_local.currentText(),
                 "cloud_model": self.cmb_cloud.currentText(),
-                "use_cloud_models": self.chk_cloud.isChecked(),
+                "use_cloud_models": (self.cmb_connectivity.currentData() or "hybrid") != "offline",
                 "context_size": self.spin_ctx.value(),
                 "temperature": self.spin_temp.value(),
                 "tools_enabled": self.chk_tools.isChecked(),
@@ -431,4 +479,7 @@ class SettingsDialog(QDialog):
         if self.chk_clear.isChecked() and self.memory is not None:
             deleted = self.memory.clear_memories()
             self.memory.log_event("info", "settings", f"Cleared {deleted} memories")
+        provider = self.cmb_llm_provider.currentData() or "ollama"
+        if provider != "ollama":
+            s.set_api_key(provider, self.ed_provider_key.text())
         self.accept()

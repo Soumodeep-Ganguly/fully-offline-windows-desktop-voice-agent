@@ -233,8 +233,16 @@ class AgentRuntime:
         return bool(model and model.endswith("cloud"))
 
     def _fallback_local_model(self) -> str | None:
-        """The local model to use when the cloud model is unavailable."""
+        """The local model to use when the cloud model is unavailable.
+
+        None when this setup has no usable local model: pure online mode,
+        or a hosted OpenAI-compatible provider (the single client cannot
+        switch to Ollama mid-turn)."""
         if self.settings is None:
+            return None
+        if getattr(self.settings, "connectivity_mode", "hybrid") == "online":
+            return None
+        if getattr(self.settings, "provider", "ollama") != "ollama":
             return None
         return self.settings.local_model or None
 

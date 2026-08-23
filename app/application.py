@@ -133,28 +133,21 @@ class VoiceAgentApplication(QApplication):
         self.db = Database(self.dirs["data"] / "localvoiceagent.db")
         self.memory = MemoryManager(self.db)
 
-        # Cloud vs local models: when cloud models are enabled and the machine
-        # is online, the chosen Ollama cloud model is used so no multi-GB
-        # local model install is required. Offline (or cloud disabled) the
-        # chosen local model is used — at least one local model is required.
+        # Cloud vs local models: decided by llm.connectivity ("online",
+        # "offline", "hybrid") and llm.provider ("ollama" or an
+        # OpenAI-compatible cloud provider). See _build_llm_stack /
+        # _refresh_cloud_models.
         self.cloud_model: str | None = None
         self.effective_agent_model = self.settings.local_model
         self.effective_reasoning_model = self.settings.local_model
         self._refresh_cloud_models()
+        self._build_llm_stack()
         # Startup detection can lose the race against a slow Wi-Fi
         # association — keep probing in the background and switch to the
         # cloud model live once connectivity appears.
         self._net_check_stop = threading.Event()
         self._schedule_online_recheck()
 
-        self.client = OllamaClient(self.settings.llm_host, timeout=self.settings.llm_timeout)
-        self.router = ModelRouter(
-            self.effective_agent_model, self.effective_reasoning_model, "auto",
-        )
-        self.llm_resources = LLMResourceManager(
-            self.client, self.effective_agent_model, self.effective_reasoning_model,
-            self.settings.get("llm.keep_alive", "10m"), bus=self.bus,
-        )
         self.app_resources = AppResourceManager(self.llm_resources, self.bus,
                                                 self.settings.get("performance.resource_poll_interval_s", 5))
 
@@ -290,24 +283,56 @@ class VoiceAgentApplication(QApplication):
 
     # --------------------------------------------------------------- models
 
+    def _build_llm_stack(self) -> None:
+        """Create the chat client, router and resource manager for the
+        configured provider (Ollama or an OpenAI-compatible cloud)."""
+        from ollama.providers import build_client
+
+        self.client = build_client(self.settings.provider, self.settings)
+        self.router = ModelRouter(
+            self.effective_agent_model, self.effective_reasoning_model, "auto",
+        )
+        self.llm_resources = LLMResourceManager(
+            self.client, self.effective_agent_model, self.effective_reasoning_model,
+            self.settings.get("llm.keep_alive", "10m"), bus=self.bus,
+        )
+
     def _refresh_cloud_models(self) -> None:
         """Decide the effective agent/reasoning models.
 
-        When cloud models are enabled in settings and the machine is online,
-        both slots point at the chosen Ollama cloud model (no local install
-        needed). Otherwise the configured local models are used. Kept as a
-        method so the settings dialog can re-apply the decision live.
+        * provider != ollama: the provider's model serves everything.
+        * offline: local Ollama model only.
+        * hybrid: cloud when online (current behavior).
+        * online: cloud/provider only — no local fallback requirement.
         """
+        from ollama.providers import PROVIDERS
+
+        mode = self.settings.connectivity_mode
+        if self.settings.provider != "ollama":
+            model = self.settings.provider_model or (
+                PROVIDERS.get(self.settings.provider, {}).get("models") or [""])[0]
+            self.cloud_model = None
+            self.effective_agent_model = model
+            self.effective_reasoning_model = model
+            self.internet_available = True  # provider is hosted by definition
+            log.info("Provider %s active — using model %s",
+                     self.settings.provider, model)
+            return
+
         self.internet_available = False
-        if self.settings.use_cloud_models:
-            self.internet_available = has_internet()
-        if self.internet_available:
-            cloud = self.settings.cloud_model
-            self.cloud_model = cloud
-            self.effective_agent_model = cloud
-            self.effective_reasoning_model = cloud
-            log.info("Internet detected — using Ollama cloud model %s", cloud)
-        else:
+        if mode != "offline":
+            # online always probes; hybrid probes only when cloud models
+            # are enabled in settings (matches the previous behavior).
+            if mode == "online" or self.settings.use_cloud_models:
+                self.internet_available = has_internet()
+            if self.internet_available:
+                cloud = self.settings.cloud_model
+                self.cloud_model = cloud
+                self.effective_agent_model = cloud
+                self.effective_reasoning_model = cloud
+                log.info("Internet detected — using Ollama cloud model %s", cloud)
+                return
+        if not self.internet_available:
             self.cloud_model = None
             self.effective_agent_model = self.settings.local_model
             self.effective_reasoning_model = self.settings.local_model
@@ -359,6 +384,8 @@ class VoiceAgentApplication(QApplication):
             self._run_setup(statuses)
             if self._shutting_down:
                 return
+            # Wizard-driven auto-approval applies to the first resolve only.
+            self.dependency_manager.auto_approve = False
             self._start_services()
             self._finish_startup()
         except Exception:  # noqa: BLE001
@@ -375,6 +402,13 @@ class VoiceAgentApplication(QApplication):
         )
 
     def _run_setup(self, statuses: list[DependencyStatus]) -> None:
+        # First run: the simplified wizard picks the connectivity mode and
+        # models BEFORE anything else, so dependency checks and installs
+        # match what the user actually chose.
+        if not self.settings.get("setup.first_run_done", False):
+            self._run_first_run_wizard()
+            statuses = self.dependency_manager.check_all()
+
         dialog = SetupCheckDialog(statuses)
         missing = missing_statuses(statuses)
         if missing:
@@ -400,21 +434,40 @@ class VoiceAgentApplication(QApplication):
         if not resolved and self._voice_input_blocked(missing):
             self._voice_enabled = False
 
-        # First run wizard.
-        if not self.settings.get("setup.first_run_done", False):
-            services = type("WizardServices", (), {
-                "test_mic": self._test_mic,
-                "test_stt": self._test_stt,
-                "test_tts": self._test_tts,
-            })()
-            wizard = FirstRunWizard(services)
-            wizard.exec()
-            # Persist the assistant/user names chosen during setup so every
-            # later session remembers them (changeable in Settings).
-            self.settings.set("general.agent_name", wizard.agent_name)
-            self.settings.set("general.user_name", wizard.user_name)
-            self.settings.set("setup.first_run_done", True)
-            self.settings.save()
+    def _run_first_run_wizard(self) -> None:
+        services = type("WizardServices", (), {"test_mic": self._test_mic})()
+        wizard = FirstRunWizard(services)
+        wizard.exec()
+        # Persist everything the wizard chose so every later session
+        # remembers it (all of it changeable in Settings).
+        s = self.settings
+        s.set("general.agent_name", wizard.agent_name)
+        s.set("general.user_name", wizard.user_name)
+        s.set("llm.connectivity", wizard.connectivity)
+        s.set("llm.provider", wizard.provider)
+        if wizard.provider != "ollama":
+            s.set("llm.provider_model", wizard.provider_model)
+            s.set_api_key(wizard.provider, wizard.api_key)
+        elif wizard.cloud_model:
+            s.set("llm.cloud_model", wizard.cloud_model)
+        s.set("llm.local_model", wizard.local_model)
+        s.set("llm.use_cloud_models", wizard.connectivity != "offline")
+        s.set("setup.first_run_done", True)
+        s.save()
+        # Re-decide cloud vs local with the chosen mode and rebuild the
+        # LLM stack for the chosen provider.
+        self._refresh_cloud_models()
+        old_resources = getattr(self, "llm_resources", None)
+        self._build_llm_stack()
+        if old_resources is not None:
+            old_resources.shutdown()
+        self.agent.client = self.client
+        self.agent.resources = self.llm_resources
+        self.agent.router = self.router
+        self.dependency_manager.cloud_model = self.cloud_model
+        # Offline/hybrid users explicitly opted into the local stack —
+        # install missing pieces without re-asking Yes/No per component.
+        self.dependency_manager.auto_approve = wizard.connectivity in ("offline", "hybrid")
 
     def _start_services(self) -> None:
         self._build_audio()
@@ -534,9 +587,13 @@ class VoiceAgentApplication(QApplication):
         # tried again and clear the sign-in hint.
         self.cloud_auth_failed = False
         self.agent.reset_cloud_fallback()
-        self.llm_resources.agent_model = self.effective_agent_model
-        self.llm_resources.reasoning_model = self.effective_reasoning_model
-        self.llm_resources.client = OllamaClient(self.settings.llm_host, timeout=self.settings.llm_timeout)
+        # The provider/client/model trio may all have changed — rebuild.
+        old_resources = self.llm_resources
+        self._build_llm_stack()
+        old_resources.shutdown()
+        self.agent.client = self.client
+        self.agent.resources = self.llm_resources
+        self.agent.router = self.router
         self.hotkeys.reset_keys()
 
     def _open_history(self) -> None:

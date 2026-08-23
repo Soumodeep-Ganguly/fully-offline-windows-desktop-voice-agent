@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QProgressBar, QPushButton, QStackedWidget, QVBoxLayout,
-    QWidget,
+    QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QProgressBar, QPushButton, QRadioButton,
+    QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from app.config import AGENT_NAME_SUGGESTIONS
@@ -180,21 +180,42 @@ class _ProgressThread(QThread):
 # ------------------------------------------------------------ first-run UI
 
 
-class FirstRunWizard(QDialog):
-    """First-run setup wizard (welcome -> checks -> tests -> finish)."""
+def _recommended_local_model() -> str:
+    """Pick a default local model from available RAM (conservative)."""
+    try:
+        from utils.system import detect_hardware
 
-    def __init__(self, services, parent=None) -> None:
+        ram = detect_hardware().ram_total_gb
+    except Exception:
+        ram = 16.0
+    if ram < 8:
+        return "qwen3.5:2b"
+    if ram >= 32:
+        return "qwen3.5:9b"
+    return "qwen3.5:4b"
+
+
+class FirstRunWizard(QDialog):
+    """Simplified first-run wizard.
+
+    Three decisions on three short pages:
+      1. names (assistant + user),
+      2. connectivity mode — Fully Online / Fully Offline / Hybrid,
+      3. the model for that mode (and API key when needed).
+    Everything else (Whisper, VAD, TTS, hotkeys) is set up automatically
+    with sensible CPU-friendly defaults.
+    """
+
+    def __init__(self, services=None, parent=None) -> None:
         super().__init__(parent)
-        self.services = services  # provides test_mic/test_stt/test_tts callbacks
-        self.setWindowTitle("LocalVoiceAgent — First-run Setup")
-        self.resize(560, 420)
+        self.services = services  # optional: provides test_mic callback
+        self.setWindowTitle("LocalVoiceAgent — Setup")
+        self.resize(600, 480)
 
         layout = QVBoxLayout(self)
         self.stack = QStackedWidget()
         layout.addWidget(self.stack)
-
-        self._build_steps()
-        self.stack.setCurrentIndex(0)
+        self._build_pages()
 
         buttons = QHBoxLayout()
         self.btn_back = QPushButton("Back")
@@ -205,56 +226,215 @@ class FirstRunWizard(QDialog):
         self.btn_finish.clicked.connect(self.accept)
         buttons.addWidget(self.btn_back)
         buttons.addStretch(1)
+        if self.services is not None and getattr(self.services, "test_mic", None):
+            self.btn_test_mic = QPushButton("Test microphone")
+            self.btn_test_mic.clicked.connect(self._test_mic)
+            buttons.addWidget(self.btn_test_mic)
         buttons.addWidget(self.btn_next)
         buttons.addWidget(self.btn_finish)
         layout.addLayout(buttons)
+
+        self.stack.setCurrentIndex(0)
         self._update_buttons()
 
-    def _add_page(self, title: str, body: str) -> None:
-        page = QWidget()
-        v = QVBoxLayout(page)
-        v.addWidget(QLabel(f"<b>{title}</b>"))
-        label = QLabel(body)
-        label.setWordWrap(True)
-        v.addWidget(label)
-        v.addStretch(1)
-        self.stack.addWidget(page)
-        self._step_titles.append(title)
+    def _test_mic(self) -> None:
+        try:
+            self.services.test_mic()
+        except Exception:
+            pass
 
-    def _add_name_pages(self) -> None:
-        """Ask what to call the assistant and what it should call the user.
-        Values are exposed via ``agent_name`` / ``user_name`` after the
-        wizard finishes (the caller persists them to settings)."""
+    # ---------------------------------------------------------------- pages
+
+    def _build_pages(self) -> None:
+        # Page 1 — welcome + names.
         page = QWidget()
         v = QVBoxLayout(page)
-        v.addWidget(QLabel("<b>Name your assistant</b>"))
-        label = QLabel("What should we call your local voice agent? "
-                       "Pick a suggestion like Luna, Jarvis or Friday — or "
-                       "type your own name.")
-        label.setWordWrap(True)
-        v.addWidget(label)
+        title = QLabel("<h2>Welcome to LocalVoiceAgent</h2>")
+        v.addWidget(title)
+        intro = QLabel(
+            "A voice assistant that can run fully offline on this PC.\n"
+            "Setup takes about a minute — pick a name and how you want to "
+            "connect.")
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+        form = QFormLayout()
         self.cmb_agent_name = QComboBox()
         self.cmb_agent_name.setEditable(True)
         self.cmb_agent_name.addItems(AGENT_NAME_SUGGESTIONS)
         self.cmb_agent_name.setCurrentText("Luna")
-        v.addWidget(self.cmb_agent_name)
+        form.addRow("Assistant name", self.cmb_agent_name)
+        self.ed_user_name = QLineEdit()
+        self.ed_user_name.setPlaceholderText("e.g. Alex (optional)")
+        form.addRow("Your name", self.ed_user_name)
+        v.addLayout(form)
         v.addStretch(1)
         self.stack.addWidget(page)
-        self._step_titles.append("Name your assistant")
 
-        page2 = QWidget()
-        v2 = QVBoxLayout(page2)
-        v2.addWidget(QLabel("<b>What should the model call you?</b>"))
-        label2 = QLabel("Enter your name (or whatever the assistant should "
-                        "call you). Leave it blank to skip.")
-        label2.setWordWrap(True)
-        v2.addWidget(label2)
-        self.ed_user_name = QLineEdit()
-        self.ed_user_name.setPlaceholderText("e.g. Alex")
-        v2.addWidget(self.ed_user_name)
-        v2.addStretch(1)
-        self.stack.addWidget(page2)
-        self._step_titles.append("Your name")
+        # Page 2 — connectivity mode.
+        # NOTE: QRadioButton renders plain text only — never embed <b> in
+        # its label or it shows literally. Bold emphasis comes from a
+        # separate rich-text QLabel under each option.
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addWidget(QLabel("<h2>How should the assistant connect?</h2>"))
+        self.rb_hybrid = QRadioButton("Hybrid — recommended")
+        self.rb_offline = QRadioButton("Fully offline")
+        self.rb_online = QRadioButton("Fully online")
+        descriptions = {
+            self.rb_hybrid:
+                "Uses the cloud model when online and automatically falls "
+                "back to a local model offline. The local model is "
+                "downloaded now so the fallback always works.",
+            self.rb_offline:
+                "Everything runs on this PC. Downloads the local AI models "
+                "once (~1-2 GB): speech recognition, voice activity "
+                "detection, text-to-speech and one local LLM of your "
+                "choice. No internet needed afterwards.",
+            self.rb_online:
+                "No large downloads. Responses come from a cloud provider "
+                "(Ollama Cloud, OpenRouter, Groq or OpenAI). Requires an "
+                "account/API key and an internet connection.",
+        }
+        for rb in (self.rb_hybrid, self.rb_offline, self.rb_online):
+            font = rb.font()
+            font.setBold(True)
+            rb.setFont(font)
+            rb.setStyleSheet("QRadioButton { spacing: 8px; }"
+                             "QRadioButton::indicator { width: 16px; height: 16px; }")
+            v.addWidget(rb)
+            desc = QLabel(descriptions[rb])
+            desc.setWordWrap(True)
+            desc.setStyleSheet("color: #94a3b8; margin-left: 24px;")
+            v.addWidget(desc)
+            v.addSpacing(10)
+        self.rb_hybrid.setChecked(True)
+        tip = QLabel("Speech recognition and text-to-speech run locally in "
+                     "all modes — your voice never has to leave this PC.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #94a3b8;")
+        v.addWidget(tip)
+        v.addStretch(1)
+        self.stack.addWidget(page)
+
+        # Page 3 — mode-specific configuration.
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addWidget(QLabel("<h2>Choose your model</h2>"))
+        self.cfg_stack = QStackedWidget()
+        v.addWidget(self.cfg_stack)
+        self._build_cfg_pages()
+        v.addStretch(1)
+        self.stack.addWidget(page)
+
+        # Page 4 — finish summary.
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addWidget(QLabel("<h2>You're all set!</h2>"))
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setWordWrap(True)
+        v.addWidget(self.lbl_summary)
+        hk = QLabel("Hotkeys: hold <b>CTRL+WINDOWS</b> and speak "
+                    "(push-to-talk), or press <b>CTRL+WINDOWS+SPACE</b> for "
+                    "continuous listening that auto-detects when you stop "
+                    "speaking.")
+        hk.setWordWrap(True)
+        v.addWidget(hk)
+        v.addStretch(1)
+        self.stack.addWidget(page)
+
+    def _build_cfg_pages(self) -> None:
+        # Offline: local model only.
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addWidget(QLabel(
+            "This local LLM is downloaded now (~2-6 GB) and answers "
+            "everything on this PC. A size matching your RAM is "
+            "pre-selected."))
+        self.cmb_local_offline = self._make_local_combo()
+        v.addWidget(QLabel("Local model:"))
+        v.addWidget(self.cmb_local_offline)
+        v.addStretch(1)
+        self.cfg_stack.addWidget(page)          # index 0 = offline
+
+        # Online: provider + key + model.
+        page = QWidget()
+        v = QVBoxLayout(page)
+        self.cmb_provider = QComboBox()
+        from ollama.providers import PROVIDERS
+
+        self._provider_ids = ["ollama", "openrouter", "groq", "openai"]
+        for pid in self._provider_ids:
+            self.cmb_provider.addItem(PROVIDERS[pid]["label"], pid)
+        self.cmb_provider.currentIndexChanged.connect(self._on_provider_changed)
+        v.addWidget(QLabel("Cloud provider:"))
+        v.addWidget(self.cmb_provider)
+        v.addWidget(QLabel("Model:"))
+        self.cmb_cloud_model = QComboBox()
+        self.cmb_cloud_model.setEditable(False)   # pick, not type
+        v.addWidget(self.cmb_cloud_model)
+        self.ed_api_key = QLineEdit()
+        self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_api_key.setPlaceholderText("API key")
+        v.addWidget(QLabel("API key:"))
+        v.addWidget(self.ed_api_key)
+        self.lbl_provider_hint = QLabel("")
+        self.lbl_provider_hint.setWordWrap(True)
+        self.lbl_provider_hint.setStyleSheet("color: #94a3b8;")
+        v.addWidget(self.lbl_provider_hint)
+        v.addStretch(1)
+        self.cfg_stack.addWidget(page)          # index 1 = online
+
+        # Hybrid: local fallback + Ollama cloud model.
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addWidget(QLabel(
+            "When online, the Ollama cloud model below answers (sign in "
+            "once with <code>ollama signin</code>). When offline, the local "
+            "model takes over automatically — it downloads now."))
+        v.addWidget(QLabel("Cloud model (online):"))
+        self.cmb_hybrid_cloud = QComboBox()
+        self.cmb_hybrid_cloud.setEditable(False)  # pick, not type
+        self.cmb_hybrid_cloud.addItems(list(self.DEFAULT_CLOUD_MODELS))
+        v.addWidget(self.cmb_hybrid_cloud)
+        v.addWidget(QLabel("Local model (offline fallback):"))
+        self.cmb_local_hybrid = self._make_local_combo()
+        v.addWidget(self.cmb_local_hybrid)
+        v.addStretch(1)
+        self.cfg_stack.addWidget(page)          # index 2 = hybrid
+
+    DEFAULT_LOCAL_MODELS = [
+        "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b",
+        "gemma4:e2b", "gemma4:e4b",
+    ]
+    DEFAULT_CLOUD_MODELS = [
+        "gemma4:cloud", "deepseek-v4-flash:cloud", "glm-5.2:cloud",
+        "minimax-m2.7:cloud", "qwen3.5:cloud", "nemotron-3-nano:30b-cloud",
+    ]
+
+    def _make_local_combo(self) -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(False)                  # pick, not type
+        combo.addItems(list(self.DEFAULT_LOCAL_MODELS))
+        recommended = _recommended_local_model()
+        idx = combo.findText(recommended)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        return combo
+
+    def _on_provider_changed(self) -> None:
+        from ollama.providers import PROVIDERS
+
+        pid = self.cmb_provider.currentData()
+        meta = PROVIDERS.get(pid, {})
+        models = meta.get("models") or []
+        self.cmb_cloud_model.clear()
+        self.cmb_cloud_model.addItems(models)
+        needs_key = bool(meta.get("needs_api_key"))
+        self.ed_api_key.setVisible(needs_key)
+        self.lbl_provider_hint.setText(
+            "Sign in once with <code>ollama signin</code> in a terminal."
+            if pid == "ollama" else
+            f"Create an API key at {meta.get('base_url', '')} and paste it "
+            "above." if needs_key else "")
 
     # ------------------------------------------------------------ properties
 
@@ -266,55 +446,56 @@ class FirstRunWizard(QDialog):
     def user_name(self) -> str:
         return self.ed_user_name.text().strip()
 
-    def _build_steps(self) -> None:
-        self._step_titles: list[str] = []
-        self._add_page("Welcome",
-                       "LocalVoiceAgent runs fully offline on this computer.\n"
-                       "This wizard will set up speech recognition, text-to-speech, "
-                       "the local AI models, and your voice hotkeys.")
-        self._add_name_pages()
-        self._add_page("Hardware detection",
-                       "This wizard detects your CPU and RAM and applies "
-                       "conservative CPU-only settings automatically.")
-        self._add_page("Ollama detection",
-                       "Ollama provides the local AI models. The wizard checks "
-                       "that it is running on http://127.0.0.1:11434.")
-        self._add_page("AI model detection",
-                       "A local model (e.g. qwen3.5:4b) runs fully offline. "
-                       "When the internet is available and cloud models are "
-                       "enabled, an Ollama cloud model is used automatically "
-                       "instead — the local model stays as the offline "
-                       "fallback.")
-        self._add_page("Audio device detection",
-                       "Your microphone and speaker are detected so voice input "
-                       "and output work.")
-        self._add_page("STT setup",
-                       "Whisper (small, quantized) converts your speech to text "
-                       "locally on the CPU.")
-        self._add_page("VAD setup",
-                       "Silero VAD detects when you start and stop speaking so "
-                       "recordings end automatically after about 800 ms of silence.")
-        self._add_page("TTS setup",
-                       "Kokoro reads responses aloud. Piper is an optional "
-                       "alternative.")
-        self._add_page("Hotkey setup",
-                       "CTRL+WINDOWS = push-to-talk. "
-                       "CTRL+WINDOWS+SPACE = auto-stop listening mode.")
-        self._add_page("Test microphone",
-                       "The next steps let you test microphone input, speech "
-                       "recognition, and voice output.")
-        self._idx_test_mic = self.stack.count() - 1
-        self._add_page("Test speech recognition",
-                       "Press Next to record a short sample and have it "
-                       "transcribed.")
-        self._idx_test_stt = self.stack.count() - 1
-        self._add_page("Test TTS",
-                       "Press Next to hear the assistant speak a test sentence.")
-        self._idx_test_tts = self.stack.count() - 1
-        self._add_page("Finish",
-                       "You're all set. The assistant will appear as a small "
-                       "floating circle. Hold CTRL+WINDOWS and speak, or press "
-                       "CTRL+WINDOWS+SPACE for automatic speech-end detection.")
+    @property
+    def connectivity(self) -> str:
+        if self.rb_offline.isChecked():
+            return "offline"
+        if self.rb_online.isChecked():
+            return "online"
+        return "hybrid"
+
+    @property
+    def provider(self) -> str:
+        if not self.rb_online.isChecked():
+            return "ollama"           # hybrid/online use the Ollama family
+        pid = self.cmb_provider.currentData()
+        return pid if pid else "ollama"
+
+    @property
+    def provider_model(self) -> str:
+        return self.cmb_cloud_model.currentText().strip()
+
+    @property
+    def api_key(self) -> str:
+        from ollama.providers import PROVIDERS
+
+        pid = self.provider
+        if pid != "ollama" and PROVIDERS.get(pid, {}).get("needs_api_key"):
+            return self.ed_api_key.text().strip()
+        return ""
+
+    @property
+    def local_model(self) -> str:
+        if self.rb_online.isChecked():
+            return self.settings_local_default()
+        if self.rb_offline.isChecked():
+            return self.cmb_local_offline.currentText().strip()
+        return self.cmb_local_hybrid.currentText().strip()
+
+    @staticmethod
+    def settings_local_default() -> str:
+        return _recommended_local_model()
+
+    @property
+    def cloud_model(self) -> str:
+        if self.rb_hybrid.isChecked():
+            return self.cmb_hybrid_cloud.currentText().strip()
+        if (self.rb_online.isChecked()
+                and self.cmb_provider.currentData() == "ollama"):
+            return self.cmb_cloud_model.currentText().strip()
+        return ""
+
+    # ---------------------------------------------------------- navigation
 
     def _back(self) -> None:
         if self.stack.currentIndex() > 0:
@@ -323,17 +504,30 @@ class FirstRunWizard(QDialog):
 
     def _next(self) -> None:
         index = self.stack.currentIndex()
-        if index == self._idx_test_mic and self.services.test_mic:
-            self.services.test_mic()
-        if index == self._idx_test_stt and self.services.test_stt:
-            self.services.test_stt()
-        if index == self._idx_test_tts and self.services.test_tts:
-            self.services.test_tts()
+        if index == 1:
+            # Entering the config page: sync it to the chosen mode.
+            cfg_index = {"hybrid": 2, "online": 1, "offline": 0}[self.connectivity]
+            self.cfg_stack.setCurrentIndex(cfg_index)
+            self._on_provider_changed()
+        if index == 2:
+            self.lbl_summary.setText(self._summary_text())
         if index < self.stack.count() - 1:
             self.stack.setCurrentIndex(index + 1)
             self._update_buttons()
         else:
             self.accept()
+
+    def _summary_text(self) -> str:
+        parts = [f"Assistant: <b>{self.agent_name}</b>",
+                 f"Mode: <b>{self.connectivity}</b>"]
+        if self.provider != "ollama":
+            parts.append(f"Provider: <b>{self.provider}</b> "
+                         f"(model {self.provider_model})")
+        elif self.cloud_model and self.connectivity != "offline":
+            parts.append(f"Cloud model: <b>{self.cloud_model}</b>")
+        if self.connectivity != "online":
+            parts.append(f"Local model: <b>{self.local_model}</b>")
+        return " &nbsp;·&nbsp; ".join(parts)
 
     def _update_buttons(self) -> None:
         index = self.stack.currentIndex()
