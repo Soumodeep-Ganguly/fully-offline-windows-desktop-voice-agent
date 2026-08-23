@@ -92,3 +92,67 @@ def test_reset_clears_state():
     assert detector.in_speech is True
     detector.reset()
     assert detector.in_speech is False
+
+
+def test_silero_v5_context_regression(tmp_path):
+    """Regression: the Silero v5 ONNX model needs the last 64 samples of the
+    previous frame prepended to each 512-sample frame (576-sample input).
+    Without it the model returns ~0.001 for ALL audio — real speech included
+    — so speech start/end never fired and auto-stop kept listening forever.
+    Uses Windows built-in SAPI TTS to synthesize real speech (offline); the
+    old code produced no speech-start event even for this audio."""
+    import os
+    import subprocess
+    import wave
+    from pathlib import Path
+
+    import numpy as np
+    import pytest
+
+    models_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "LocalVoiceAgent" / "models"
+    model_path = models_dir / "silero_vad.onnx"
+    if not model_path.exists():
+        pytest.skip("silero_vad.onnx not installed")
+
+    wav_path = tmp_path / "speech.wav"
+    ps = (
+        "$ErrorActionPreference='Stop';"
+        "Add-Type -AssemblyName System.Speech;"
+        "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        "$fmt=New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo("
+        "16000,[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,"
+        "[System.Speech.AudioFormat.AudioChannel]::Mono);"
+        f"$s.SetOutputToWaveFile('{wav_path}',$fmt);"
+        "$s.Speak('Hello there how are you today');"
+        "$s.SetOutputToDefaultAudioDevice()"
+    )
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       capture_output=True, timeout=30, check=True)
+    except Exception:
+        pytest.skip("Windows SAPI TTS unavailable")
+
+    with wave.open(str(wav_path)) as w:
+        audio = np.frombuffer(w.readframes(w.getnframes()),
+                              dtype=np.int16).astype(np.float32) / 32767.0
+
+    from vad.silero import SileroVAD
+
+    vad = SileroVAD(model_path)
+    vad.load()
+
+    started, ended = [], []
+    det = SpeechActivityDetector(
+        frame_duration_s=512 / 16000, silence_duration=0.8,
+        minimum_speech_duration=0.3, maximum_duration=60, sensitivity=0.5,
+        on_speech_start=lambda: started.append(True),
+        on_speech_end=lambda d: ended.append(d),
+    )
+    for i in range(0, len(audio) - 511, 512):
+        det.feed(vad.probability(audio[i:i + 512]))
+    # Trailing silence: the utterance must complete.
+    for _ in range(int(1.6 / (512 / 16000))):
+        det.feed(vad.probability(np.zeros(512, dtype=np.float32)))
+
+    assert started, "speech start never detected (context-less v5 feed bug)"
+    assert ended, "speech end never detected"

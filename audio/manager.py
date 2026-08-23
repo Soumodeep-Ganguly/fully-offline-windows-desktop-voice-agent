@@ -105,6 +105,11 @@ class AudioManager:
         if self.vad is not None and self.vad.is_available():
             try:
                 self.vad.load()
+                # Fresh LSTM/context per session — leftover state from the
+                # previous utterance must not skew this one.
+                reset = getattr(self.vad, "reset", None)
+                if callable(reset):
+                    reset()
                 self._detector = self._make_timing_detector()
                 return
             except Exception as exc:

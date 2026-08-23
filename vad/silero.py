@@ -28,7 +28,9 @@ class SileroVAD(VADEngine):
         self.model_path = Path(model_path) if model_path is not None else None
         self._session = None
         self._state: np.ndarray | None = None
-        self._context: list = [0] * 64
+        # Last 64 samples of the previous frame — the v5 ONNX graph expects
+        # them PREPENDED to every 512-sample frame (576-sample input).
+        self._context = np.zeros(64, dtype=np.float32)
 
     def is_available(self) -> bool:
         return self.model_path is not None and self.model_path.exists()
@@ -54,7 +56,7 @@ class SileroVAD(VADEngine):
 
     def _reset_state(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = [0] * 64
+        self._context = np.zeros(64, dtype=np.float32)
 
     def probability(self, frame) -> float:
         """frame: numpy float32 array of 512 samples at 16 kHz."""
@@ -62,9 +64,12 @@ class SileroVAD(VADEngine):
             self.load()
         if not isinstance(frame, np.ndarray):
             frame = np.asarray(frame, dtype=np.float32)
+        frame = np.asarray(frame, dtype=np.float32).ravel()
         if len(frame) < FRAME_SIZE:
-            frame = np.pad(frame, (0, FRAME_SIZE - len(frame))).astype(np.float32)
-        input_ = frame[:FRAME_SIZE].astype(np.float32).reshape(1, -1)
+            frame = np.pad(frame, (0, FRAME_SIZE - len(frame)))
+        frame = frame[:FRAME_SIZE].astype(np.float32, copy=False)
+        # v5 model input: [64-sample context || 512 new samples].
+        input_ = np.concatenate([self._context, frame]).reshape(1, -1)
         outputs = self._session.run(
             None,
             {
@@ -73,8 +78,9 @@ class SileroVAD(VADEngine):
                 "sr": np.array(SAMPLE_RATE, dtype=np.int64),
             },
         )
-        prob = float(outputs[0][0][0])
+        prob = float(outputs[0].ravel()[0])
         self._state = outputs[1]
+        self._context = frame[-64:].copy()
         return prob
 
     def reset(self) -> None:
