@@ -53,7 +53,13 @@ class Speaker:
         """Queue audio for playback. Returns immediately."""
         if audio is None or len(audio) == 0:
             return
-        self._queue.put((np.asarray(audio, dtype=np.float32), sample_rate or self.sample_rate))
+        # Set synchronously, NOT in the worker thread: the worker may take
+        # a moment (library import + device open) before it would set this,
+        # and callers rely on is_playing() being true the instant play()
+        # returns — otherwise "speaking" ends before audio is heard.
+        self._playing.set()
+        self._queue.put((np.asarray(audio, dtype=np.float32),
+                         sample_rate or self.sample_rate))
         if self._thread is None or not self._thread.is_alive():
             self._start_worker()
 
@@ -72,7 +78,18 @@ class Speaker:
             pass
 
     def _run(self) -> None:
-        import sounddevice as sd  # type: ignore
+        try:
+            import sounddevice as sd  # type: ignore
+        except Exception:
+            # No audio backend available — drop queued audio instead of
+            # leaving is_playing() stuck true forever.
+            while not self._queue.empty():
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            self._playing.clear()
+            return
 
         idx = self._resolve_device_index()
         while not self._stop_event.is_set():
@@ -83,7 +100,6 @@ class Speaker:
             if self._stop_event.is_set():
                 break
             try:
-                self._playing.set()
                 # Written in chunks so playback progress paces the amplitude
                 # callbacks (a single write would give no timing feedback).
                 chunk_size = max(1, rate // 10)
@@ -98,7 +114,10 @@ class Speaker:
             except Exception:
                 pass
             finally:
-                self._playing.clear()
+                # Only clear when nothing else is queued — otherwise a
+                # queued-but-not-started item would briefly read as idle.
+                if self._queue.empty() or self._stop_event.is_set():
+                    self._playing.clear()
 
     def is_playing(self) -> bool:
         return self._playing.is_set()

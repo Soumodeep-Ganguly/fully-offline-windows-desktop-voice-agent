@@ -165,11 +165,11 @@ class CharacterWidget(QWidget):
 
     def _offset(self) -> tuple[int, int]:
         try:
-            ox, oy = self.settings.get("character.offset", [0, -200])
+            ox, oy = self.settings.get("character.offset", [-30, -190])
             s = self._scale()
             return int(ox * s), int(oy * s)
         except Exception:
-            return 0, -200
+            return -30, -190
 
     def follow_island(self, island_pos) -> None:
         ox, oy = self._offset()

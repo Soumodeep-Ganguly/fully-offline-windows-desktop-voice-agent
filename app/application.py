@@ -683,15 +683,24 @@ class VoiceAgentApplication(QApplication):
             final = self.agent.run(transcript, on_sentence=on_sentence)
             self.memory.add_message("assistant", final)
             # Do NOT drop to IDLE yet: sentences may still be queued or
-            # playing (first Kokoro load alone can take seconds). Stay
-            # SPEAKING until the TTS pipeline is fully drained, or bail out
-            # early if we were interrupted (hotkey / error reset the state).
+            # playing (first Kokoro load alone can take seconds). Wait until
+            # the TTS pipeline is fully drained. Deliberately NOT keyed on
+            # state.is_in(SPEAKING): an error/interrupt elsewhere must not
+            # drop the state to IDLE while audio is still pending —
+            # interruption itself drains is_busy() via TTSManager.stop().
             if self.tts_manager is not None:
                 deadline = time.time() + 300.0
-                while (self.state.is_in(SPEAKING)
-                       and self.tts_manager.is_busy()
-                       and time.time() < deadline):
+                waited = False
+                while self.tts_manager.is_busy():
+                    waited = True
+                    if time.time() >= deadline:
+                        log.warning("[SPEAK] drain deadline hit with %d "
+                                    "sentence(s) pending",
+                                    self.tts_manager.pending_count())
+                        break
                     time.sleep(0.05)
+                if waited:
+                    log.info("[SPEAK] all sentences played — going idle")
             # Flush any buffered tail already handled by agent.run.
             self._set_state(IDLE)
         except Exception as exc:  # noqa: BLE001
@@ -699,6 +708,11 @@ class VoiceAgentApplication(QApplication):
             self._fail("pipeline", str(exc))
 
     def _set_state(self, state: str) -> None:
+        if self.state.state == state:
+            # Idempotent re-entry (e.g. every streamed sentence re-requests
+            # SPEAKING): falling through would raise InvalidTransition and
+            # the reset() fallback would flash the UI to IDLE mid-speech.
+            return
         try:
             self.state.transition(state)
         except Exception:

@@ -36,6 +36,29 @@ Entry point `main.py` → `VoiceAgentApplication` (`app/application.py`), which 
 - LLM can only invoke tools registered in `ToolRegistry` (`tools/registry.py`) with schema-validated args. Shell tool is disabled by default (`tools.shell_enabled`). Don't bypass permissions/confirmation.
 - Config: `config/defaults.json` is deep-merged under user's `%APPDATA%\LocalVoiceAgent\config.json`; models load by local path, never from the network at runtime.
 
+## UI layer (`ui/`)
+
+- `FloatingWidget` is the floating island (82x24, frameless translucent `Qt.Tool`). Hover reveals gear (Settings) and X (quit) buttons; double-click emits `auto_listen_requested` → continuous auto-stop listening. Drag emits `position_changed`; hover survives spurious leave events via a 250 ms grace re-check against `QCursor.pos`.
+- `CharacterWidget` (`ui/character_widget.py`) is a decorative chibi character window above the island. **It sets `WA_TransparentForMouseEvents` — never remove this**, or it steals hover/clicks from the island. `CharacterAnimator` is pure logic (Qt-free) so it stays unit-testable; hand poses ease toward per-state targets.
+- Settings dialog uses a sidebar (`QListWidget#settingsSidebar` + `QStackedWidget`), not tabs.
+- Cross-thread UI updates go through `_UiBridge` queued signals (`app/application.py`) — bus handlers run on the publisher's thread.
+
+## TTS / lip sync
+
+- `Speaker` writes playback in 100 ms chunks and emits per-chunk RMS via `on_amplitude` → `TTSManager.on_amplitude` → `TOPIC_TTS_AMPLITUDE` on the bus → `_UiBridge.amplitudeChanged` → character mouth.
+- `TTSManager._pending` counts accepted-but-not-played sentences; `is_busy()` = pending or speaker playing. The pipeline thread (`_process_utterance`) stays in SPEAKING until `is_busy()` drains — don't shortcut it to IDLE when `agent.run()` returns.
+
+## Internet / cloud detection
+
+- `utils/system.has_internet()` probes multiple endpoints with retries (single-host single-attempt checks caused false "offline" at startup).
+- If cloud models are enabled but startup detection fails, a daemon thread (`net-recheck`, stopped by `_exit`) re-probes every 2 s for ~60 s and switches to the cloud model live via `_on_online_ui`.
+
+## VAD / auto-stop
+
+- If the Silero model is missing or inference fails repeatedly (25 frames), `AudioManager` fails over to `EnergyVoiceGate` (`vad/base.py`) — an adaptive-RMS gate fed into the same `SpeechActivityDetector` timing machine. Never leave auto_stop mode without a working detector: it would listen until the 60 s max duration.
+- `EnergyVoiceGate` classifies via threshold + envelope statistics: only STATIONARY windows (low CV *and* small max-min spread) may move the noise floor — speech never raises it, so long replies can't make it go deaf. A 1.5 s grace in `_auto_stop_utterance` suppresses calibration-time false ends.
+- `SpeechActivityDetector.feed` advances its own virtual clock (`frame_duration_s` per call); pass explicit timestamps only in tests.
+
 ## Testing notes
 
 - Root `conftest.py` adds the project root to `sys.path`, so packages import as top-level (`from app.config import ...`) even when pytest runs from elsewhere.

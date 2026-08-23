@@ -68,3 +68,28 @@ def test_reset_returns_to_idle(machine):
     machine.transition(THINKING)
     machine.reset()
     assert machine.state == IDLE
+
+
+def test_set_state_is_idempotent_for_repeated_speaking():
+    """Regression: the pipeline re-requests SPEAKING for every streamed
+    sentence. The redundant transition must be a no-op -- the old fallback
+    (reset + retry) published IDLE mid-speech and could not get back to
+    SPEAKING (IDLE->SPEAKING is not a legal move), leaving the UI idle
+    while audio kept playing."""
+    from app.application import VoiceAgentApplication
+
+    class _Harness:
+        def __init__(self):
+            self.state = StateMachine(EventBus())
+
+    h = _Harness()
+    events = []
+    h.state.add_listener(lambda _o, n: events.append(n))
+
+    VoiceAgentApplication._set_state(h, THINKING)
+    VoiceAgentApplication._set_state(h, SPEAKING)   # first sentence
+    VoiceAgentApplication._set_state(h, SPEAKING)   # second sentence
+    VoiceAgentApplication._set_state(h, SPEAKING)   # third sentence
+
+    assert h.state.state == SPEAKING
+    assert events == [THINKING, SPEAKING]  # no spurious IDLE flash

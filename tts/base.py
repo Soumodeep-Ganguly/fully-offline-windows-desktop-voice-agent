@@ -104,6 +104,9 @@ class TTSManager:
         audible — i.e. the agent must remain in the SPEAKING state."""
         return self._pending > 0 or self.speaker.is_playing()
 
+    def pending_count(self) -> int:
+        return self._pending
+
     def _notify(self, playing: bool) -> None:
         if self.on_state:
             try:

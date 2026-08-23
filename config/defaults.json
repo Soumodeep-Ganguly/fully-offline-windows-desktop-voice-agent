@@ -12,7 +12,7 @@
   "character": {
     "enabled": true,
     "scale": 1.0,
-    "offset": [0, -200]
+    "offset": [-30, -190]
   },
   "voice_input": {
     "microphone": null,

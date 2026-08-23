@@ -19,7 +19,14 @@ from typing import Callable
 import numpy as np
 
 from audio.microphone import Microphone, MicrophoneError
-from vad.base import SpeechActivityDetector, VADEngine
+from utils.logging import get_logger
+from vad.base import EnergyVoiceGate, SpeechActivityDetector, VADEngine
+
+log = get_logger("audio")
+
+# Consecutive VAD inference failures before falling back to the energy gate
+# (~0.8 s of frames at 32 ms).
+_VAD_FAILURE_LIMIT = 25
 
 
 class AudioManager:
@@ -46,9 +53,13 @@ class AudioManager:
         self._mode: str | None = None
         self._started_at: float = 0.0
         self._detector: SpeechActivityDetector | None = None
+        self._vad_failed = False          # neural VAD unusable this session
+        self._vad_error_count = 0         # consecutive inference failures
+        self._energy_gate: EnergyVoiceGate | None = None
         self._active = threading.Event()
         self._stop_requested = False
         self._worker: threading.Thread | None = None
+        self._frames_received = 0
 
     # ------------------------------------------------------------ listening
 
@@ -58,6 +69,7 @@ class AudioManager:
             return
         self._mode = mode
         self._stop_requested = False
+        self._frames_received = 0
         with self._buffer_lock:
             self._buffer = []
         self._started_at = time.monotonic()
@@ -87,24 +99,39 @@ class AudioManager:
 
     def _setup_detector(self) -> None:
         self._detector = None
+        self._vad_failed = False
+        self._vad_error_count = 0
+        self._energy_gate = None
         if self.vad is not None and self.vad.is_available():
             try:
                 self.vad.load()
-                silence = float(self.settings.get("voice_input.silence_duration", 0.8)) if self.settings else 0.8
-                min_speech = float(self.settings.get("voice_input.minimum_speech_duration", 0.3)) if self.settings else 0.3
-                max_dur = float(self.settings.get("voice_input.maximum_recording_duration", 60)) if self.settings else 60
-                sensitivity = float(self.settings.get("voice_input.vad_sensitivity", 0.5)) if self.settings else 0.5
-                self._detector = SpeechActivityDetector(
-                    frame_duration_s=self.microphone.FRAME_SIZE / self.microphone.sample_rate,
-                    silence_duration=silence,
-                    minimum_speech_duration=min_speech,
-                    maximum_duration=max_dur,
-                    sensitivity=sensitivity,
-                    on_speech_start=lambda: self._notify_speech(True),
-                    on_speech_end=lambda _d: self._auto_stop_utterance(),
-                )
-            except Exception:
-                self._detector = None
+                self._detector = self._make_timing_detector()
+                return
+            except Exception as exc:
+                log.warning("Silero VAD failed to load (%s) — falling back "
+                            "to energy-based detection", exc)
+        elif self.vad is not None:
+            log.warning("Silero VAD model not available — using energy-based "
+                        "detection for auto-stop")
+        # Fallback: the timing state machine is reused, but fed a binary
+        # probability from an adaptive RMS gate so auto-stop always works.
+        self._energy_gate = EnergyVoiceGate()
+        self._detector = self._make_timing_detector()
+
+    def _make_timing_detector(self) -> SpeechActivityDetector:
+        silence = float(self.settings.get("voice_input.silence_duration", 0.8)) if self.settings else 0.8
+        min_speech = float(self.settings.get("voice_input.minimum_speech_duration", 0.3)) if self.settings else 0.3
+        max_dur = float(self.settings.get("voice_input.maximum_recording_duration", 60)) if self.settings else 60
+        sensitivity = float(self.settings.get("voice_input.vad_sensitivity", 0.5)) if self.settings else 0.5
+        return SpeechActivityDetector(
+            frame_duration_s=self.microphone.FRAME_SIZE / self.microphone.sample_rate,
+            silence_duration=silence,
+            minimum_speech_duration=min_speech,
+            maximum_duration=max_dur,
+            sensitivity=sensitivity,
+            on_speech_start=lambda: self._notify_speech(True),
+            on_speech_end=lambda _d: self._auto_stop_utterance(),
+        )
 
     def stop_listening(self) -> None:
         """End capture (push-to-talk release). Finalizes the utterance."""
@@ -144,6 +171,17 @@ class AudioManager:
                     max_dur = float(self.settings.get("voice_input.maximum_recording_duration", 60))
                     if time.monotonic() - self._started_at >= max_dur:
                         break
+                # No-audio watchdog: a silent/muted device delivers no
+                # callbacks at all — fail fast instead of "listening" for
+                # the full max duration with an empty buffer.
+                if (self._frames_received == 0
+                        and time.monotonic() - self._started_at >= 5.0):
+                    log.warning("no audio frames received from microphone "
+                                "within 5 s")
+                    if self.on_error:
+                        self.on_error("Microphone delivered no audio — "
+                                      "check the input device/mute state.")
+                    break
                 time.sleep(0.02)
         finally:
             self.microphone.stop()
@@ -157,20 +195,50 @@ class AudioManager:
     def _on_frame(self, frame: np.ndarray) -> None:
         if not self._active.is_set():
             return
+        self._frames_received += 1
         with self._buffer_lock:
             self._buffer.append(frame)
-        if self._detector is not None and self._mode == "auto_stop":
-            try:
+        if self._detector is None or self._mode != "auto_stop":
+            return
+        try:
+            if self._vad_failed or self._energy_gate is not None:
+                prob = self._energy_gate.probability(frame)
+            else:
                 prob = self.vad.probability(frame)
-                self._detector.feed(prob)
-            except Exception:
-                pass
+                self._vad_error_count = 0
+        except Exception as exc:
+            self._vad_error_count += 1
+            if self._vad_error_count == 1:
+                log.warning("VAD inference failing (%s)", exc)
+            if self._vad_error_count >= _VAD_FAILURE_LIMIT \
+                    and self._energy_gate is None:
+                # Neural VAD is unusable — switch to the energy gate so
+                # auto-stop keeps working instead of listening forever.
+                log.warning("VAD failed %d frames in a row — switching to "
+                            "energy-based detection", self._vad_error_count)
+                self._vad_failed = True
+                self._energy_gate = EnergyVoiceGate()
+                try:
+                    self._detector.reset()
+                except Exception:
+                    pass
+                return
+            return
+        try:
+            self._detector.feed(prob)
+        except Exception:
+            pass
 
     def _auto_stop_utterance(self) -> None:
         # VAD detected speech end — let the capture loop wind down; the
         # finally block stops the microphone and finalizes the utterance.
         # (Calling microphone.stop() from the VAD callback thread could
         # deadlock the sounddevice audio thread.)
+        # Grace: while the energy gate calibrates its noise floor (~2 s),
+        # ambient noise can briefly read as "speech ended" — ignore ends in
+        # that window so a session doesn't stop before the user speaks.
+        if time.monotonic() - self._started_at < 1.5:
+            return
         self._stop_requested = True
 
     def _finalize(self) -> None:

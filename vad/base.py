@@ -7,7 +7,6 @@ speech-start / speech-end events — it is fully unit-testable without a model.
 
 from __future__ import annotations
 
-import time
 from abc import ABC, abstractmethod
 from typing import Callable
 
@@ -63,6 +62,7 @@ class SpeechActivityDetector:
         self._speech_started_at: float | None = None
         self._silence_since: float | None = None
         self._last_timestamp: float | None = None
+        self._clock = 0.0   # advances one frame_duration_s per fed frame
 
     # -------------------------------------------------------------- config
 
@@ -75,8 +75,15 @@ class SpeechActivityDetector:
 
     def feed(self, probability: float, timestamp: float | None = None) -> bool:
         """Feed one frame's probability. Returns True when an utterance
-        completes (speech end or maximum duration)."""
-        ts = timestamp if timestamp is not None else time.monotonic()
+        completes (speech end or maximum duration).
+
+        Without an explicit timestamp the internal clock advances by one
+        ``frame_duration_s`` per call."""
+        if timestamp is not None:
+            ts = timestamp
+        else:
+            self._clock += self.frame_duration_s
+            ts = self._clock
         self._last_timestamp = ts
         is_speech = probability >= self.threshold
 
@@ -111,6 +118,7 @@ class SpeechActivityDetector:
         self._speech_started_at = None
         self._silence_since = None
         self._last_timestamp = None
+        self._clock = 0.0
 
     # ---------------------------------------------------------------- state
 
@@ -130,3 +138,72 @@ class SpeechActivityDetector:
             return True
         # Too short to be real speech — treat as noise, stay silent.
         return False
+
+
+class EnergyVoiceGate:
+    """RMS-energy fallback for when the neural VAD is unavailable or failing.
+
+    Produces a binary 0/1 "probability" from the frame's RMS level using an
+    adaptive noise floor plus an envelope-variance discriminator:
+
+    * DYNAMIC signals (coefficient of variation of the recent RMS window is
+      high — speech has syllable swings) are classified purely against the
+      current threshold, and never move the floor — so even a 60 s nonstop
+      reply cannot push the threshold out of reach.
+    * STATIONARY signals (flat RMS — ambient hum/noise) calibrate the floor
+      toward themselves quickly, in both directions.
+
+    Feed its output into ``SpeechActivityDetector`` to reuse all of the
+    timing/state logic.
+    """
+
+    WINDOW = 32          # ~1 s of frames at 32 ms
+    STATIONARY_CV = 0.35
+
+    def __init__(self, multiplier: float = 4.0, minimum: float = 0.0005,
+                 adapt_rate: float = 0.05) -> None:
+        self.multiplier = multiplier
+        self.minimum = minimum
+        self.adapt_rate = adapt_rate
+        self.floor: float | None = None
+        self._window: list[float] = []
+
+    def probability(self, frame) -> float:
+        import numpy as np
+
+        data = np.asarray(frame, dtype=np.float32)
+        rms = float(np.sqrt(np.mean(np.square(data, dtype=np.float64))))
+        if self.floor is None:
+            # Start low, NOT from the first frame: opening mid-speech must
+            # not calibrate the floor to speech level (everything after
+            # would read as silence forever).
+            self.floor = self.minimum
+        self._window.append(rms)
+        if len(self._window) > self.WINDOW:
+            self._window.pop(0)
+
+        threshold = max(self.floor * self.multiplier, self.minimum)
+
+        if len(self._window) >= self.WINDOW:
+            mean = sum(self._window) / len(self._window)
+            variance = sum((v - mean) ** 2 for v in self._window) / len(self._window)
+            cv = (variance ** 0.5 / mean) if mean > 0 else 0.0
+            spread = max(self._window) - min(self._window)
+            # Stationary needs BOTH a low CV and a genuinely flat envelope.
+            # A mostly-loud window sprinkled with a few dips has borderline
+            # CV but a large spread — that is speech, not noise.
+            stationary = cv < self.STATIONARY_CV and spread < 0.6 * mean
+        else:
+            stationary = False     # not enough history — assume speech-like
+
+        if stationary:
+            # Flat signal: ambient noise (or a pathological held tone).
+            # Calibrate the floor toward it, then judge against the updated
+            # threshold so steady noise settles to silence within seconds.
+            if rms < self.floor:
+                self.floor = rms
+            else:
+                self.floor += (rms - self.floor) * self.adapt_rate
+            threshold = max(self.floor * self.multiplier, self.minimum)
+
+        return 1.0 if rms >= threshold else 0.0
