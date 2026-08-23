@@ -661,6 +661,12 @@ class VoiceAgentApplication(QApplication):
 
     def _process_utterance(self, audio, sample_rate: int) -> None:
         try:
+            # Continuous mode (auto-stop trigger): when the turn finishes the
+            # agent goes back to listening instead of idling. Push-to-talk
+            # sessions always end in IDLE.
+            continuous = bool(
+                self.audio_manager is not None
+                and self.audio_manager.mode == "auto_stop")
             self._set_state(TRANSCRIBING)
             if self.stt is None:
                 raise RuntimeError("STT not available")
@@ -669,7 +675,7 @@ class VoiceAgentApplication(QApplication):
             self.bus.publish(TOPIC_TRANSCRIPT, {"final": True, "text": transcript})
             log.info("[USER] %s", transcript)
             if not transcript.strip():
-                self._set_state(IDLE)
+                self._finish_turn(continuous)
                 return
             self._set_state(THINKING)
             self.memory.add_message("user", transcript)
@@ -700,12 +706,28 @@ class VoiceAgentApplication(QApplication):
                         break
                     time.sleep(0.05)
                 if waited:
-                    log.info("[SPEAK] all sentences played — going idle")
+                    if continuous:
+                        log.info("[SPEAK] all sentences played — "
+                                 "listening again")
+                    else:
+                        log.info("[SPEAK] all sentences played — going idle")
             # Flush any buffered tail already handled by agent.run.
-            self._set_state(IDLE)
+            self._finish_turn(continuous)
         except Exception as exc:  # noqa: BLE001
             log.exception("pipeline failed")
             self._fail("pipeline", str(exc))
+
+    def _finish_turn(self, was_continuous: bool) -> None:
+        """Settle after a processed utterance. Continuous (auto-stop)
+        sessions resume listening immediately; push-to-talk ends in IDLE."""
+        if self.state.is_in(LISTENING):
+            # The user already triggered a new session while this turn was
+            # finishing — don't stomp it back through IDLE.
+            return
+        self._set_state(IDLE)
+        if (was_continuous and self._voice_enabled
+                and not self._shutting_down):
+            self._start_listening("auto_stop")
 
     def _set_state(self, state: str) -> None:
         if self.state.state == state:

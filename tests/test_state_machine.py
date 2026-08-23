@@ -93,3 +93,94 @@ def test_set_state_is_idempotent_for_repeated_speaking():
 
     assert h.state.state == SPEAKING
     assert events == [THINKING, SPEAKING]  # no spurious IDLE flash
+
+
+def _app():
+    from app.application import VoiceAgentApplication
+    return VoiceAgentApplication
+
+
+def _make_app_harness():
+    from app.events import EventBus
+    from app.state_machine import StateMachine
+
+    class _FakeAudio:
+        def __init__(self):
+            self.started_with = []
+
+        @property
+        def mode(self):
+            return "auto_stop"
+
+        def start_listening(self, mode):
+            self.started_with.append(mode)
+
+    class _Harness:
+        def __init__(self, voice_enabled=True):
+            self.bus = EventBus()
+            self.state = StateMachine(self.bus)
+            self._voice_enabled = voice_enabled
+            self._shutting_down = False
+            self.audio_manager = _FakeAudio()
+
+        def _start_listening(self, mode):
+            # Mirrors the real guard: only start when not already listening.
+            if self.state.is_in(LISTENING):
+                return
+            self.state.transition(LISTENING)
+            self.audio_manager.start_listening(mode)
+
+        def _set_state(self, state):
+            if self.state.state == state:
+                return
+            try:
+                self.state.transition(state)
+            except Exception:
+                pass
+
+    return _Harness
+
+
+def test_finish_turn_continuous_resumes_listening():
+    VoiceAgentApplication = _app()
+    h = _make_app_harness()()
+    h.state.transition(THINKING)
+    h._set_state(SPEAKING)
+    VoiceAgentApplication._finish_turn(h, was_continuous=True)
+    assert h.state.state == LISTENING              # back to listening...
+    assert h.audio_manager.started_with == ["auto_stop"]
+
+
+def test_finish_turn_ptt_goes_idle():
+    VoiceAgentApplication = _app()
+    h = _make_app_harness()()
+    h.state.transition(THINKING)
+    h._set_state(SPEAKING)
+    VoiceAgentApplication._finish_turn(h, was_continuous=False)
+    assert h.state.state == IDLE                   # push-to-talk ends idle
+    assert h.audio_manager.started_with == []
+
+
+def test_finish_turn_no_resume_when_voice_disabled():
+    VoiceAgentApplication = _app()
+    h = _make_app_harness()(voice_enabled=False)
+    h.state.transition(THINKING)
+    h._set_state(SPEAKING)
+    VoiceAgentApplication._finish_turn(h, was_continuous=True)
+    assert h.state.state == IDLE
+    assert h.audio_manager.started_with == []
+
+
+def test_finish_turn_does_not_stomp_active_session():
+    """User re-triggered listening while the turn was finishing — the
+    pipeline must not yank it through IDLE."""
+    VoiceAgentApplication = _app()
+    h = _make_app_harness()()
+    h.state.transition(THINKING)
+    h._set_state(SPEAKING)
+    h.state.transition(LISTENING)                  # new session mid-turn
+    events = []
+    h.bus.subscribe("state", lambda _t, s: events.append(s))
+    VoiceAgentApplication._finish_turn(h, was_continuous=True)
+    assert h.state.state == LISTENING
+    assert events == []                            # no spurious transitions
