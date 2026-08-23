@@ -99,6 +99,7 @@ class SettingsDialog(QDialog):
         self.sidebar.currentRowChanged.connect(self._on_section_changed)
 
         self._build_general()
+        self._build_character()
         self._build_voice_input()
         self._build_voice_output()
         self._build_llm()
@@ -161,6 +162,64 @@ class SettingsDialog(QDialog):
         elif current:
             combo.addItem(current)
             combo.setCurrentText(current)
+
+    def _build_character(self) -> None:
+        from ui.character_widget import CHARACTER_PRESETS, render_preview
+
+        s = self.settings
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        row = QHBoxLayout()
+        form = QFormLayout()
+        self.cmb_character = QComboBox()
+        for pid, preset in CHARACTER_PRESETS.items():
+            self.cmb_character.addItem(preset["label"], pid)
+        saved = str(s.get("character.preset", "luna"))
+        idx = self.cmb_character.findData(saved)
+        self.cmb_character.setCurrentIndex(max(0, idx))
+        self.cmb_character.currentIndexChanged.connect(self._on_character_changed)
+        form.addRow("Character", self.cmb_character)
+
+        self.chk_char_enabled = QCheckBox()
+        self.chk_char_enabled.setChecked(bool(s.get("character.enabled", True)))
+        form.addRow("Show character", self.chk_char_enabled)
+
+        self.spin_char_scale = QDoubleSpinBox()
+        self.spin_char_scale.setRange(0.5, 2.0)
+        self.spin_char_scale.setSingleStep(0.1)
+        self.spin_char_scale.setValue(float(s.get("character.scale", 1.0)))
+        form.addRow("Size", self.spin_char_scale)
+        row.addLayout(form)
+
+        # Live thumbnail of the selected character.
+        self.lbl_char_preview = QLabel()
+        self.lbl_char_preview.setMinimumSize(140, 200)
+        self.lbl_char_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._update_character_preview()
+        row.addWidget(self.lbl_char_preview)
+        layout.addLayout(row)
+
+        hint = QLabel("The character reacts to the agent: it listens while "
+                      "blue, thinks while purple, speaks (with lip sync) "
+                      "while green. Changes apply on Save.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #94a3b8;")
+        layout.addWidget(hint)
+        layout.addStretch(1)
+        self._add_page("Character", page)
+
+    def _on_character_changed(self) -> None:
+        self._update_character_preview()
+
+    def _update_character_preview(self) -> None:
+        from ui.character_widget import render_preview
+
+        pid = self.cmb_character.currentData() or "luna"
+        image = render_preview(pid, 120)
+        from PySide6.QtGui import QPixmap
+
+        self.lbl_char_preview.setPixmap(QPixmap.fromImage(image))
 
     def _build_general(self) -> None:
         s = self.settings
@@ -431,6 +490,11 @@ class SettingsDialog(QDialog):
                 "theme": self.cmb_theme.currentText(),
                 "agent_name": self.cmb_agent_name.currentText().strip() or "Luna",
                 "user_name": self.ed_user_name.text().strip(),
+            },
+            "character": {
+                "preset": self.cmb_character.currentData() or "luna",
+                "enabled": self.chk_char_enabled.isChecked(),
+                "scale": round(self.spin_char_scale.value(), 2),
             },
             "voice_input": {
                 "microphone": self.cmb_mic.currentText() if self.cmb_mic.currentText() != "Default" else None,

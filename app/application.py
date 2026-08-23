@@ -594,7 +594,31 @@ class VoiceAgentApplication(QApplication):
         self.agent.client = self.client
         self.agent.resources = self.llm_resources
         self.agent.router = self.router
+        self._apply_character_settings()
         self.hotkeys.reset_keys()
+
+    def _apply_character_settings(self) -> None:
+        """Apply Character page changes live: preset, size, visibility."""
+        if not self.settings.get("general.show_floating_widget", True):
+            return  # no island -> no character anchor; needs restart anyway
+        enabled = bool(self.settings.get("character.enabled", True))
+        if self.character is None and enabled:
+            from ui.character_widget import CharacterWidget
+
+            self.character = CharacterWidget(self.settings, island=self.widget)
+            self.widget.position_changed.connect(self.character.follow_island)
+            self.character.show()
+            return
+        if self.character is None:
+            return
+        self.character.setVisible(enabled)
+        if not enabled:
+            return
+        preset = str(self.settings.get("character.preset", "luna"))
+        self.character.set_preset(preset)
+        self.character.apply_scale()
+        if self.widget is not None:
+            self.character.follow_island(self.widget.pos())
 
     def _open_history(self) -> None:
         HistoryDialog(self.memory).exec()
