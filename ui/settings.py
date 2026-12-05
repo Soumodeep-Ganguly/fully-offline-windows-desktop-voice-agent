@@ -9,9 +9,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QProgressBar, QPushButton, QSpinBox, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+    QStackedWidget, QVBoxLayout, QWidget,
 )
 
 
@@ -153,8 +153,15 @@ class SettingsDialog(QDialog):
         self.sidebar.setFixedWidth(150)
         self.sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.pages = QStackedWidget()
+        # Pages live in a scroll area so the window can be resized freely:
+        # a long hint label or model id would otherwise set a minimum width
+        # wider than the screen, which made the dialog look unresizable.
+        self.pages_scroll = QScrollArea()
+        self.pages_scroll.setWidgetResizable(True)
+        self.pages_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.pages_scroll.setWidget(self.pages)
         content.addWidget(self.sidebar)
-        content.addWidget(self.pages, 1)
+        content.addWidget(self.pages_scroll, 1)
         self.sidebar.currentRowChanged.connect(self._on_section_changed)
 
         self._build_general()
@@ -175,6 +182,18 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+        # No single widget may dictate the window width: combos shrink instead
+        # of sizing to their longest entry, and long labels wrap.
+        for combo in self.findChildren(QComboBox):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(12)
+        for label in self.findChildren(QLabel):
+            if len(label.text()) > 40:
+                label.setWordWrap(True)
+        self.setMinimumSize(560, 420)
+        self.setSizeGripEnabled(True)
 
         if self.sidebar.count() > 0:
             self.sidebar.setCurrentRow(0)

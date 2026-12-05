@@ -400,3 +400,15 @@ def test_save_round_trips_dropdown_values(qapp, tmp_path):
     assert settings.get("voice_input.language") == "fr"
     assert settings.get("voice_output.kokoro_voice") == "af_bella"
     assert settings.get("llm.host") == "http://localhost:11434"
+
+
+def test_settings_dialog_is_resizable(qapp, tmp_path):
+    # Long hint labels and model ids used to push the layout's minimum width
+    # to ~1800 px, so the window could not be shrunk or grown usefully.
+    dlg = make_dialog(tmp_path)
+    assert dlg.minimumSizeHint().width() < 800
+    assert dlg.minimumSize().width() <= 560
+    assert dlg.isSizeGripEnabled()
+    # Pages scroll instead of forcing the window wider.
+    assert dlg.pages_scroll.widgetResizable() is True
+    assert dlg.pages_scroll.widget() is dlg.pages
