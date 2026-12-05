@@ -3,7 +3,10 @@
   "general": {
     "start_with_windows": false,
     "show_floating_widget": true,
-    "widget_position": [20, 120],
+    "widget_position": [
+      20,
+      120
+    ],
     "theme": "dark",
     "startup_behavior": "start_in_background",
     "agent_name": "Luna",
@@ -11,9 +14,14 @@
   },
   "character": {
     "enabled": true,
+    "engine": "procedural",
+    "live2d_model": "",
     "preset": "luna",
     "scale": 1.0,
-    "offset": [-30, -190]
+    "offset": [
+      -30,
+      -190
+    ]
   },
   "voice_input": {
     "microphone": null,
@@ -40,33 +48,83 @@
     "connectivity": "hybrid",
     "provider": "ollama",
     "provider_model": "",
+    "fallback_order": [
+      "openai",
+      "groq",
+      "openrouter",
+      "gemini"
+    ],
+    "provider_errors": {},
     "local_model": "qwen3.5:4b",
     "local_model_choices": [
-      "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3.5:27b",
-      "gemma4:e2b", "gemma4:e4b", "gemma4:12b", "nemotron-3-nano:4b"
+      "qwen3.5:0.8b",
+      "qwen3.5:2b",
+      "qwen3.5:4b",
+      "qwen3.5:9b",
+      "qwen3.5:27b",
+      "gemma4:e2b",
+      "gemma4:e4b",
+      "gemma4:12b",
+      "nemotron-3-nano:4b"
     ],
     "use_cloud_models": true,
     "cloud_model": "deepseek-v4-flash:cloud",
     "cloud_model_choices": [
-      "gemma4:cloud", "gemma4:31b-cloud", "deepseek-v4-flash:cloud",
-      "glm-5.2:cloud", "glm-5.1:cloud", "minimax-m2.7:cloud", "minimax-m3:cloud",
-      "qwen3.5:cloud", "qwen3.5:397b-cloud", "nemotron-3-nano:30b-cloud"
+      "gemma4:cloud",
+      "gemma4:31b-cloud",
+      "deepseek-v4-flash:cloud",
+      "glm-5.2:cloud",
+      "glm-5.1:cloud",
+      "minimax-m2.7:cloud",
+      "minimax-m3:cloud",
+      "qwen3.5:cloud",
+      "qwen3.5:397b-cloud",
+      "nemotron-3-nano:30b-cloud"
     ],
     "api_keys": {
       "openai": "",
       "groq": "",
-      "openrouter": ""
+      "openrouter": "",
+      "gemini": ""
     },
     "context_size": 4096,
     "temperature": 0.2,
     "keep_alive": "10m",
     "timeout": 120,
-    "tools_enabled": true
+    "tools_enabled": true,
+    "provider_models": {},
+    "recent_models": {}
   },
   "hotkeys": {
-    "push_to_talk": ["ctrl", "win"],
-    "auto_stop": ["ctrl", "win", "space"],
-    "interrupt": ["ctrl", "win"]
+    "push_to_talk": [
+      "ctrl",
+      "win"
+    ],
+    "auto_stop": [
+      "ctrl",
+      "win",
+      "space"
+    ],
+    "interrupt": [
+      "ctrl",
+      "win"
+    ]
+  },
+  "wakeword": {
+    "enabled": false,
+    "engine": "whisper",
+    "phrase": "hey luna",
+    "sensitivity": 0.5,
+    "threshold": 0.55,
+    "cooldown_s": 3.0,
+    "interrupt_while_speaking": true
+  },
+  "mobile": {
+    "enabled": false,
+    "voice_enabled": true,
+    "host": "0.0.0.0",
+    "port": 8765,
+    "token": ""
   },
   "memory": {
     "enabled": true,

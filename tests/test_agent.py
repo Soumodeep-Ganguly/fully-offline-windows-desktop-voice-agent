@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 
 from app.events import EventBus
 from ollama.agent import AgentRuntime
@@ -223,3 +225,52 @@ def test_mixed_thinking_and_content_speaks_content_only():
     assert result == "Sure. I'll do that."
     assert sentences == ["Sure.", "I'll do that."]
     assert "reasoning" not in result
+
+
+def test_turns_are_serialized_across_threads():
+    """A phone turn asked mid-reply must queue, not interleave tool calls."""
+
+    class SlowClient(FakeClient):
+        def __init__(self):
+            super().__init__([
+                [{"message": {"content": "first answer"}}],
+                [{"message": {"content": "second answer"}}],
+            ])
+            self.active = 0
+            self.peak = 0
+            self.guard = threading.Lock()
+
+        def chat_stream(self, model, messages, tools=None, keep_alive=None, options=None):
+            with self.guard:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            try:
+                time.sleep(0.15)
+                return super().chat_stream(model, messages, tools=tools,
+                                           keep_alive=keep_alive, options=options)
+            finally:
+                with self.guard:
+                    self.active -= 1
+
+    agent = make_agent([[]])
+    slow = SlowClient()
+    agent.client = slow
+
+    results: list[str] = []
+    barrier = threading.Barrier(2)
+
+    def worker(text: str) -> None:
+        barrier.wait(timeout=5)
+        results.append(agent.run(text))
+
+    threads = [threading.Thread(target=worker, args=(text,))
+               for text in ("desktop question", "phone question")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert sorted(results) == ["first answer", "second answer"]
+    assert slow.peak == 1        # never two turns inside the agent at once
+    assert slow.active == 0
+    assert agent.busy is False

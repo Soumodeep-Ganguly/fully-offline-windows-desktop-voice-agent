@@ -5,6 +5,7 @@ import pytest
 
 from memory.database import Database
 from memory.manager import MemoryManager
+from tools import desktop
 from tools.notes import build_tools as notes_tools
 from tools.permissions import PermissionLevel
 from tools.registry import Tool, ToolContext, ToolRegistry
@@ -138,6 +139,104 @@ def test_notes_via_memory(tmp_path):
     assert updated.success is True
     deleted = registry.execute("delete_note", {"note_id": note_id})
     assert deleted.success is True
+
+
+def test_window_matching_by_title_and_exe():
+    from tools.windows import _window_matches
+
+    chrome = r"C:\Program Files\Google\Chrome\chrome.exe"
+    assert _window_matches("chrome", "Settings - Google Chrome", chrome)
+    assert _window_matches("chrome.exe", "Settings - Google Chrome", chrome)
+    assert _window_matches("visual studio code", "main.py - Visual Studio Code",
+                           r"C:\...\Code.exe")
+    assert not _window_matches("spotify", "Untitled - Notepad", r"C:\...\notepad.exe")
+    assert not _window_matches("", "Untitled - Notepad", r"C:\...\notepad.exe")
+
+
+def test_windows_tools_include_focus_and_list():
+    from tools.windows import build_tools
+
+    names = {tool.name for tool in build_tools()}
+    assert {"focus_window", "list_open_windows"} <= names
+
+
+def test_destructive_tools_require_confirmation():
+    from tools.notes import build_tools as notes_build
+    from tools.windows import build_tools as windows_build
+
+    by_name = {t.name: t for t in windows_build() + notes_build() + desktop.build_tools()}
+    assert by_name["close_application"].permission == PermissionLevel.CONFIRM
+    assert by_name["delete_note"].permission == PermissionLevel.CONFIRM
+    assert by_name["lock_workstation"].permission == PermissionLevel.CONFIRM
+    assert by_name["open_folder"].permission == PermissionLevel.SAFE
+    assert by_name["search_files"].permission == PermissionLevel.SAFE
+
+
+class _Settings(dict):
+    """Minimal stand-in for the app settings object (only .get is used)."""
+
+
+def test_confirmed_tool_denied_does_not_run(tmp_path):
+    calls = []
+    context = make_context(tmp_path)
+    context.settings = _Settings({"tools.confirm_destructive": True})
+    context.confirm = lambda prompt: False
+    registry = ToolRegistry(context)
+    registry.register(
+        Tool(
+            name="delete_note",
+            description="delete",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda _ctx: calls.append(1) or {"success": True},
+            permission=PermissionLevel.CONFIRM,
+        )
+    )
+    result = registry.execute("delete_note", {})
+    assert result.success is False
+    assert "denied" in result.error
+    assert calls == []
+
+
+def test_search_files_finds_matches(tmp_path):
+    (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "more-notes.md").write_text("hi", encoding="utf-8")
+    (tmp_path / "other.log").write_text("x", encoding="utf-8")
+
+    registry = ToolRegistry(make_context(tmp_path))
+    for tool in desktop.build_tools():
+        registry.register(tool)
+    result = registry.execute("search_files", {"query": "notes", "folder": str(tmp_path)})
+    assert result.success is True
+    assert len(result.data["files"]) == 2
+
+    filtered = registry.execute(
+        "search_files", {"query": "notes", "folder": str(tmp_path), "extension": "md"}
+    )
+    assert [Path(p).name for p in filtered.data["files"]] == ["more-notes.md"]
+
+    missing = registry.execute("search_files", {"query": "zzz", "folder": str(tmp_path)})
+    assert missing.success is True
+    assert missing.data["files"] == []
+
+
+def test_open_folder_rejects_missing_path(tmp_path):
+    from tools.desktop import _open_folder
+
+    result = _open_folder(str(tmp_path / "does-not-exist"), None)
+    assert result["success"] is False
+    assert "No such folder" in result["output"]
+
+
+def test_desktop_tool_schemas_are_valid():
+    from tools.permissions import validate_parameters
+
+    sample = {"query": "x", "text": "x", "path": "x"}
+    for tool in desktop.build_tools():
+        required = tool.parameters.get("required", [])
+        validate_parameters(tool.parameters, {name: sample[name] for name in required})
+        assert tool.description
+        assert tool.parameters["type"] == "object"
 
 
 def test_ollama_schema_shape():

@@ -18,6 +18,9 @@ logs/
 models/
 config/local.json
 
+# Third-party Live2D model packs (large, vendor-licensed — import locally)
+live2d/
+
 # PyInstaller
 build/
 dist/

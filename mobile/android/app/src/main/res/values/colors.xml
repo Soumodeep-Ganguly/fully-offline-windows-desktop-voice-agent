@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Luna Remote brand colours. Keep in sync with tool/generate_icons.py. -->
+    <color name="brand_background">#241F52</color>
+    <color name="splash_background">#241F52</color>
+    <color name="ic_launcher_background">#241F52</color>
+</resources>

@@ -50,12 +50,13 @@ class ToolContext:
     """Per-execution context injected into every tool handler.
 
     Attributes are populated by the Application; handlers use them to reach
-    memory, settings, and (rarely) to request UI confirmation.
+    memory, settings, timers, and (rarely) to request UI confirmation.
     """
 
     def __init__(self) -> None:
         self.memory: Any = None
         self.settings: Any = None
+        self.timers: Any = None
         self.confirm: Callable[[str], bool] = lambda prompt: False
         self.log: Callable[[str], None] = lambda _msg: None
 

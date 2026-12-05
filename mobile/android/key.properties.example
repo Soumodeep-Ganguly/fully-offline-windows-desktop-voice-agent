@@ -1,0 +1,8 @@
+# Copy to key.properties and fill in your own keystore. Never commit the real file.
+# Create a keystore with:
+#   keytool -genkeypair -v -keystore app/luna-release.jks -alias luna \
+#     -keyalg RSA -keysize 2048 -validity 10000 -storetype PKCS12
+storePassword=your-store-password
+keyPassword=your-key-password
+keyAlias=luna
+storeFile=luna-release.jks

@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from tools.permissions import PermissionLevel
 from tools.registry import ToolContext, Tool
 
 # Friendly-name -> launch target. Only well-known, stable Windows entries.
@@ -113,6 +114,80 @@ def _close_application(name: str, _ctx: ToolContext) -> dict:
     return {"success": False, "output": f"No open window found for '{name}'"}
 
 
+def _window_matches(name: str, title: str, exe: str) -> bool:
+    """Pure match test: a friendly name, exe name, or window-title fragment."""
+    wanted = (name or "").strip().lower().replace(".exe", "")
+    if not wanted:
+        return False
+    title_l = (title or "").lower()
+    exe_l = os.path.basename(exe or "").lower().replace(".exe", "")
+    return wanted == exe_l or wanted in title_l or wanted in exe_l
+
+
+def _open_windows() -> list[dict]:
+    """Every visible, titled top-level window (hwnd, title, exe path)."""
+    import win32api  # type: ignore
+    import win32gui  # type: ignore
+    import win32process  # type: ignore
+
+    rows: list[dict] = []
+
+    def _collect(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return
+        title = win32gui.GetWindowText(hwnd) or ""
+        if not title:
+            return
+        exe = ""
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            handle = win32api.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+            if handle:
+                exe = win32process.GetModuleFileNameEx(handle, 0)
+                win32api.CloseHandle(handle)
+        except Exception:
+            pass
+        rows.append({"hwnd": hwnd, "title": title, "exe": exe})
+
+    win32gui.EnumWindows(_collect, None)
+    return rows
+
+
+def _focus_window(name: str, _ctx: ToolContext) -> dict:
+    """Bring an already-open window to the front by app name or title."""
+    import win32con  # type: ignore
+    import win32gui  # type: ignore
+
+    try:
+        rows = _open_windows()
+    except Exception as exc:
+        return {"success": False, "output": f"Failed to enumerate windows: {exc}"}
+    for row in rows:
+        if not _window_matches(name, row["title"], row["exe"]):
+            continue
+        try:
+            hwnd = row["hwnd"]
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception as exc:
+            return {"success": False, "output": f"Could not focus '{name}': {exc}"}
+        return {"success": True, "output": f"Switched to {row['title']}",
+                "data": {"title": row["title"]}}
+    return {"success": False, "output": f"No open window found for '{name}'"}
+
+
+def _list_open_windows(_ctx: ToolContext) -> dict:
+    try:
+        titles = [row["title"] for row in _open_windows()]
+    except Exception as exc:
+        return {"success": False, "output": f"Could not list windows: {exc}"}
+    if not titles:
+        return {"success": True, "output": "No open windows.", "data": {"windows": []}}
+    return {"success": True, "output": "; ".join(titles[:25]),
+            "data": {"windows": titles[:25]}}
+
+
 def _get_active_window(_ctx: ToolContext) -> dict:
     import win32gui  # type: ignore
 
@@ -162,11 +237,33 @@ def build_tools() -> list:
                 "required": ["name"],
             },
             handler=_close_application,
+            # Losing unsaved work is easy to do by accident, so ask first.
+            permission=PermissionLevel.CONFIRM,
         ),
         Tool(
             name="get_active_window",
             description="Return the title of the currently active window.",
             parameters={"type": "object", "properties": {}},
             handler=_get_active_window,
+        ),
+        Tool(
+            name="focus_window",
+            description=(
+                "Switch to an already-open window by application name or a "
+                "fragment of its title (e.g. 'chrome', 'code', 'spotify'). "
+                "Restores it first if it is minimised."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+            handler=_focus_window,
+        ),
+        Tool(
+            name="list_open_windows",
+            description="List the titles of the windows that are currently open.",
+            parameters={"type": "object", "properties": {}},
+            handler=_list_open_windows,
         ),
     ]

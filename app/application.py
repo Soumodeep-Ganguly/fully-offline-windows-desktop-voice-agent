@@ -10,6 +10,7 @@ Startup order:
 
 from __future__ import annotations
 
+import secrets
 import sys
 import threading
 import time
@@ -42,8 +43,11 @@ from setup.dependency_manager import DependencyManager
 from setup.dependency_checks import VOICE_INPUT, missing_statuses, DependencyStatus
 from tools.permissions import PermissionLevel
 from tools.registry import ToolContext, ToolRegistry
+from tools.timers import TimerService, humanize
+from ui.character_widget import emotion_for_text
 from ui.floating_widget import FloatingWidget
 from ui.history import HistoryDialog
+from ui.pair_dialog import PairPhoneDialog
 from ui.settings import SettingsDialog
 from ui.setup_wizard import FirstRunWizard, ProgressDialog, SetupCheckDialog, YesNoDialog
 from ui.styles import APP_QSS
@@ -63,6 +67,8 @@ class _UiBridge(QObject):
     warning = Signal(str, str)
     amplitudeChanged = Signal(float)
     internetOnline = Signal()
+    emotionChanged = Signal(str)
+    wakeWord = Signal()
 
     def __init__(self, app, parent=None) -> None:
         super().__init__(parent)
@@ -70,6 +76,9 @@ class _UiBridge(QObject):
         self.warning.connect(app._on_warning_ui, Qt.ConnectionType.QueuedConnection)
         self.amplitudeChanged.connect(app._on_amplitude_ui,
                                       Qt.ConnectionType.QueuedConnection)
+        self.emotionChanged.connect(app._on_emotion_ui,
+                                    Qt.ConnectionType.QueuedConnection)
+        self.wakeWord.connect(app._on_wake_ui, Qt.ConnectionType.QueuedConnection)
         self.internetOnline.connect(app._on_online_ui,
                                     Qt.ConnectionType.QueuedConnection)
 
@@ -171,6 +180,17 @@ class VoiceAgentApplication(QApplication):
         self.vad = None
         self.tts_manager = None
         self.audio_manager: AudioManager | None = None
+        # Whisper is shared by the pipeline and the wake-word transcriber;
+        # one lock keeps two threads out of CTranslate2 at the same time.
+        self._stt_lock = threading.Lock()
+        self.wake_listener = None
+        # LAN bridge for the phone client (started only when enabled).
+        self.mobile_bridge = None
+        # Settings the running bridge was built from, so a save that did not
+        # touch them keeps phones connected.
+        self._mobile_applied: tuple | None = None
+        self._mobile_unsubs: list = []
+        self._mobile_amplitude_at = 0.0
 
         # UI.
         self.tray = None
@@ -210,14 +230,26 @@ class VoiceAgentApplication(QApplication):
         self.tool_context.confirm = self.confirm_bridge.confirm
         self.tool_context.log = lambda m: log.info("%s", m)
 
+        # Timers persist in SQLite: the UI polls them once a second and
+        # speaks when one is due (see _poll_timers). Restoring here keeps a
+        # reminder counting while the app is closed.
+        self.timers = TimerService(store=self.memory)
+        restored = self.timers.restore()
+        if restored:
+            log.info("Restored %d pending timer(s) from the database", restored)
+        self.tool_context.timers = self.timers
+
         self.registry = ToolRegistry(self.tool_context)
-        from tools import browser, clipboard, notes, shell, system, windows
+        from tools import browser, clipboard, desktop, media, notes, shell, system, timers, windows
 
         self.registry.register_many(windows.build_tools())
+        self.registry.register_many(desktop.build_tools())
         self.registry.register_many(clipboard.build_tools())
         self.registry.register_many(browser.build_tools())
         self.registry.register_many(notes.build_tools())
         self.registry.register_many(system.build_tools())
+        self.registry.register_many(media.build_tools())
+        self.registry.register_many(timers.build_tools())
         self.registry.register_many(shell.build_tools(enabled=bool(self.settings.get("tools.shell_enabled", False))))
 
     def _build_agent(self) -> None:
@@ -236,19 +268,13 @@ class VoiceAgentApplication(QApplication):
         """Lazily create audio engines (dependency-aware)."""
         if self.audio_manager is not None:
             return
-        from stt.whisper_engine import WhisperEngine
         from vad.silero import SileroVAD, default_model_path
 
         mic = Microphone(sample_rate=int(self.settings.get("voice_input.sample_rate", 16000)),
                          device=self.settings.get("voice_input.microphone"))
         speaker = Speaker(device=self.settings.get("voice_output.speaker"))
 
-        self.stt = WhisperEngine(
-            model=self.settings.whisper_model,
-            language=self.settings.get("voice_input.language", "en"),
-            cpu_threads=int(self.settings.get("voice_input.cpu_threads", 0) or 0),
-            models_dir=self.dirs["models"],
-        )
+        self.stt = self._create_stt()
         self.vad = SileroVAD(default_model_path(self.dirs["models"]))
 
         from tts.base import TTSManager
@@ -281,14 +307,33 @@ class VoiceAgentApplication(QApplication):
         self.audio_manager.on_speech_state = self._on_speech_state
         self.audio_manager.on_error = lambda msg: self._fail("audio", msg)
 
+    def _create_stt(self):
+        """Whisper engine from settings — shared by desktop and phone audio."""
+        from stt.whisper_engine import WhisperEngine
+
+        return WhisperEngine(
+            model=self.settings.whisper_model,
+            language=self.settings.get("voice_input.language", "en"),
+            cpu_threads=int(self.settings.get("voice_input.cpu_threads", 0) or 0),
+            models_dir=self.dirs["models"],
+        )
+
     # --------------------------------------------------------------- models
 
     def _build_llm_stack(self) -> None:
         """Create the chat client, router and resource manager for the
         configured provider (Ollama or an OpenAI-compatible cloud)."""
-        from ollama.providers import build_client
+        from ollama.providers import FallbackClient, build_client
 
-        self.client = build_client(self.settings.provider, self.settings)
+        # Failover: a hosted provider that rejects the key/model (or is down)
+        # is skipped for the rest of the session and the next configured
+        # provider answers the same turn instead.
+        self.client = FallbackClient(
+            self.settings.provider,
+            build_client(self.settings.provider, self.settings),
+            self.settings,
+            on_fallback=self._on_provider_fallback,
+        )
         self.router = ModelRouter(
             self.effective_agent_model, self.effective_reasoning_model, "auto",
         )
@@ -309,8 +354,10 @@ class VoiceAgentApplication(QApplication):
 
         mode = self.settings.connectivity_mode
         if self.settings.provider != "ollama":
-            model = self.settings.provider_model or (
-                PROVIDERS.get(self.settings.provider, {}).get("models") or [""])[0]
+            model = (self.settings.provider_model
+                     or (self.settings.provider_models(self.settings.provider)
+                         or PROVIDERS.get(self.settings.provider, {}).get("models")
+                         or [""])[0])
             self.cloud_model = None
             self.effective_agent_model = model
             self.effective_reasoning_model = model
@@ -371,6 +418,7 @@ class VoiceAgentApplication(QApplication):
         self.llm_resources.reasoning_model = self.effective_reasoning_model
         self.dependency_manager.cloud_model = self.cloud_model
         self.agent.reset_cloud_fallback()
+        self._update_tray_tooltip()
         log.info("Internet detected after startup — switched to cloud model %s",
                  self.cloud_model)
         self._notify("Cloud models enabled",
@@ -469,10 +517,83 @@ class VoiceAgentApplication(QApplication):
         # install missing pieces without re-asking Yes/No per component.
         self.dependency_manager.auto_approve = wizard.connectivity in ("offline", "hybrid")
 
+    def _create_character(self, force_procedural: bool = False):
+        """Character factory: real Live2D model when the engine is selected
+        AND a model resolves; otherwise the procedural painter. Never
+        raises — a broken Live2D setup degrades to the built-in character."""
+        if not force_procedural and \
+                self.settings.get("character.engine", "procedural") == "live2d":
+            try:
+                from setup.live2d_models import installed_models
+                from ui.live2d_widget import Live2DCharacterWidget
+
+                models_dir = self.dirs["models"]
+                name = str(self.settings.get("character.live2d_model", ""))
+                installed = installed_models(models_dir)
+                # Auto-import once from the repo's live2d/ folder when
+                # nothing is installed yet (first-time convenience).
+                if not installed:
+                    from setup.live2d_models import import_all, repo_model_sources
+
+                    imported = import_all(repo_model_sources(), models_dir)
+                    log.info("Auto-imported Live2D models: %s", imported)
+                    installed = installed_models(models_dir)
+                if not installed:
+                    raise RuntimeError("no Live2D models are installed")
+                info = installed.get(name) or next(iter(installed.values()))
+                widget = Live2DCharacterWidget(
+                    self.settings, island=self.widget,
+                    model_path=str(info.entry_path), preset_id=info.name,
+                    on_load_failed=self._on_live2d_load_failed)
+                if name != info.name:
+                    self.settings.set("character.live2d_model", info.name)
+                    self.settings.save()
+                log.info("Live2D character active: %s", info.name)
+                return widget
+            except Exception as exc:
+                log.warning("Live2D character unavailable (%s) — using "
+                            "procedural character instead", exc)
+        from ui.character_widget import CharacterWidget
+
+        return CharacterWidget(self.settings, island=self.widget)
+
+    def _on_live2d_load_failed(self) -> None:
+        """The GL surface could not load its model — swap in the built-in
+        character so the user is never left with a blank window."""
+        if self._shutting_down or getattr(self.character, "gl", None) is None:
+            return
+        log.warning("Live2D load failed at runtime — switching to the "
+                    "built-in procedural character")
+        old = self.character
+        old.hide()
+        old.deleteLater()
+        from ui.character_widget import CharacterWidget
+
+        self.character = CharacterWidget(self.settings, island=self.widget)
+        self.widget.position_changed.connect(self.character.follow_island)
+        self.character.set_state(self.state.state)
+        self.character.show()
+
+    def _spawn_character(self) -> None:
+        old = self.character
+        if old is not None:
+            shutdown = getattr(old, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+            old.hide()
+            old.deleteLater()
+        self.character = self._create_character()
+        self.widget.position_changed.connect(self.character.follow_island)
+        # Re-sync current agent state onto the (new) character.
+        self.character.set_state(self.state.state)
+        if not self.background:
+            self.character.show()
+
     def _start_services(self) -> None:
         self._build_audio()
         self.tray = SystemTray(self._app_icon())
         self.tray.show()
+        self._update_tray_tooltip()
         self._connect_tray()
 
         if self.settings.get("general.show_floating_widget", True):
@@ -481,18 +602,26 @@ class VoiceAgentApplication(QApplication):
             if not self.background:
                 self.widget.show()
             if self.settings.get("character.enabled", True):
-                from ui.character_widget import CharacterWidget
-
-                self.character = CharacterWidget(self.settings, island=self.widget)
-                self.widget.position_changed.connect(self.character.follow_island)
-                if not self.background:
-                    self.character.show()
+                self._spawn_character()
             self.widget.close_clicked.connect(self._exit)
             self.widget.auto_listen_requested.connect(self._on_auto_listen)
 
         self.hotkeys.start()
         self.app_resources.start()
         self.app_resources.on_warning = self._on_warning_from_worker
+
+        # Hands-free listening is opt-in: the mic stays closed until the
+        # user turns it on from the tray (wakeword.enabled).
+        self._start_wake_word()
+        # Phone client bridge is opt-in too (mobile.enabled).
+        self._start_mobile_bridge()
+
+        # Reminders: polled on the Qt thread, spoken through the same TTS
+        # pipeline as replies, and shown as a tray balloon.
+        self._timer_poll = QTimer(self)
+        self._timer_poll.setInterval(1000)
+        self._timer_poll.timeout.connect(self._poll_timers)
+        self._timer_poll.start()
 
         # Default TTS state so the widget reflects the initial condition.
         self.widget.set_state(self.state.state) if self.widget else None
@@ -521,6 +650,20 @@ class VoiceAgentApplication(QApplication):
 
     # ------------------------------------------------------------------ tray
 
+    def _update_tray_tooltip(self) -> None:
+        """Show the provider/model that will answer, e.g. on hover."""
+        if getattr(self, "tray", None) is None:
+            return
+        label = self.settings.provider_label
+        model = (getattr(self, "effective_agent_model", "")
+                 or self.settings.active_model_label())
+        where = "local"
+        if self.settings.provider != "ollama":
+            where = "hosted"
+        elif self.cloud_model:
+            where = "Ollama Cloud"
+        self.tray.set_tooltip(f"LocalVoiceAgent — {label}: {model or 'no model'} ({where})")
+
     def _connect_tray(self) -> None:
         t = self.tray
         t.act_show_hide.triggered.connect(self._toggle_widget)
@@ -528,6 +671,9 @@ class VoiceAgentApplication(QApplication):
         t.act_history.triggered.connect(self._open_history)
         t.act_enable_voice.triggered.connect(self._enable_voice)
         t.act_disable_voice.triggered.connect(self._disable_voice)
+        t.act_wake_word.triggered.connect(self._toggle_wake_word)
+        t.act_wake_word.setChecked(bool(self.settings.get("wakeword.enabled", False)))
+        t.act_pair_phone.triggered.connect(self._open_pair_dialog)
         t.act_reload_models.triggered.connect(self._reload_models)
         t.act_restart.triggered.connect(self._restart_agent)
         t.act_exit.triggered.connect(self._exit)
@@ -572,16 +718,32 @@ class VoiceAgentApplication(QApplication):
     def _on_settings_closed(self, _result: int) -> None:
         self._settings_dialog = None
 
+    def _on_provider_fallback(self, provider: str, model: str) -> None:
+        """Called from the agent thread after a provider failover."""
+        log.warning("[PROVIDER FALLBACK] switched to %s (%s)", provider, model)
+        if self.bus:
+            self.bus.publish(TOPIC_AGENT_STATUS, {
+                "status": "provider_fallback",
+                "detail": (f"The previous provider failed, so {provider} "
+                           f"answered with {model} instead. Check its key and "
+                           "model in Settings → LLM."),
+            })
+
     def _on_agent_status_topic(self, _topic: str, payload) -> None:
         # Published from the pipeline worker thread — marshal to the UI
         # thread before touching the tray.
-        if isinstance(payload, dict) and payload.get("status") == "cloud_unavailable":
+        if not isinstance(payload, dict):
+            return
+        if payload.get("status") == "cloud_unavailable":
             self.cloud_auth_failed = True
             self.ui_bridge.warning.emit("Cloud model unavailable", payload.get("detail", ""))
+        elif payload.get("status") == "provider_fallback":
+            self.ui_bridge.warning.emit("Provider switched", payload.get("detail", ""))
 
     def _apply_settings_changes(self) -> None:
         """Apply live changes after the user saves Settings."""
         self._refresh_cloud_models()
+        self._update_tray_tooltip()
         self.dependency_manager.cloud_model = self.cloud_model
         # The user may have signed in to Ollama — let the cloud model be
         # tried again and clear the sign-in hint.
@@ -596,23 +758,36 @@ class VoiceAgentApplication(QApplication):
         self.agent.router = self.router
         self._apply_character_settings()
         self.hotkeys.reset_keys()
+        self._apply_wake_word_settings()
+        self._apply_mobile_settings()
+
+    def _apply_wake_word_settings(self) -> None:
+        """Re-arm hands-free listening after the Settings dialog is saved."""
+        enabled = bool(self.settings.get("wakeword.enabled", False))
+        if self.tray is not None:
+            self.tray.act_wake_word.setChecked(enabled)
+        self._stop_wake_word()
+        if enabled:
+            self._start_wake_word()
 
     def _apply_character_settings(self) -> None:
-        """Apply Character page changes live: preset, size, visibility."""
+        """Apply Character page changes live: engine/model, size, visibility."""
         if not self.settings.get("general.show_floating_widget", True):
             return  # no island -> no character anchor; needs restart anyway
         enabled = bool(self.settings.get("character.enabled", True))
-        if self.character is None and enabled:
-            from ui.character_widget import CharacterWidget
-
-            self.character = CharacterWidget(self.settings, island=self.widget)
-            self.widget.position_changed.connect(self.character.follow_island)
-            self.character.show()
-            return
         if self.character is None:
+            if enabled and self.widget is not None:
+                self._spawn_character()
             return
         self.character.setVisible(enabled)
         if not enabled:
+            return
+        # Engine or model switched -> rebuild through the factory. A
+        # procedural preset switch stays in-place.
+        engine = self.settings.get("character.engine", "procedural")
+        current_is_live2d = hasattr(self.character, "gl")
+        if engine == "live2d" or current_is_live2d:
+            self._spawn_character()
             return
         preset = str(self.settings.get("character.preset", "luna"))
         self.character.set_preset(preset)
@@ -626,10 +801,14 @@ class VoiceAgentApplication(QApplication):
     def _enable_voice(self) -> None:
         self._voice_enabled = True
         self.tray.act_enable_voice.setChecked(True)
+        if self.wake_listener is not None and self.state.is_in(IDLE):
+            self.wake_listener.resume()
 
     def _disable_voice(self) -> None:
         self._voice_enabled = False
         self.tray.act_enable_voice.setChecked(False)
+        if self.wake_listener is not None:
+            self.wake_listener.pause()
         self._stop_current_flow()
 
     def _reload_models(self) -> None:
@@ -652,7 +831,13 @@ class VoiceAgentApplication(QApplication):
         self._shutting_down = True
         self._net_check_stop.set()
         self.hotkeys.stop()
+        self._stop_wake_word()
+        self._stop_mobile_bridge()
         self.app_resources.stop()
+        if self.character is not None:
+            shutdown = getattr(self.character, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
         self._stop_current_flow()
         if self.tts_manager is not None:
             self.tts_manager.shutdown()
@@ -675,6 +860,351 @@ class VoiceAgentApplication(QApplication):
     def _on_warning_ui(self, title: str, message: str) -> None:
         if self.tray:
             self.tray.show_message(title, message)
+
+    # ------------------------------------------------------------ wake word
+
+    def _wake_phrase(self) -> str:
+        return str(self.settings.get("wakeword.phrase", "hey luna") or "hey luna")
+
+    def _start_wake_word(self) -> bool:
+        """Open the background listener when the user has enabled it."""
+        if self.wake_listener is not None and self.wake_listener.running:
+            return True
+        if not bool(self.settings.get("wakeword.enabled", False)):
+            return False
+
+        from wakeword.engines import build_engine
+        from wakeword.listener import WakeListener
+
+        engine = build_engine(
+            str(self.settings.get("wakeword.engine", "whisper")),
+            self._wake_phrase(),
+            models_dir=self.dirs["models"],
+            transcribe=self._wake_transcribe,
+            threshold=float(self.settings.get("wakeword.threshold", 0.55)),
+            cooldown_s=float(self.settings.get("wakeword.cooldown_s", 3.0)),
+            sensitivity=float(self.settings.get("wakeword.sensitivity", 0.5)),
+            on_error=lambda msg: log.warning("wake word: %s", msg),
+        )
+        if not engine.is_available():
+            log.warning("wake-word engine %r unavailable", engine.name)
+            self._notify("Wake word",
+                         "The wake-word engine is unavailable on this machine.")
+            self.settings.set("wakeword.enabled", False)
+            self.settings.save()
+            if self.tray is not None:
+                self.tray.act_wake_word.setChecked(False)
+            return False
+
+        mic = Microphone(
+            sample_rate=int(self.settings.get("voice_input.sample_rate", 16000)),
+            device=self.settings.get("voice_input.microphone"),
+        )
+        self.wake_listener = WakeListener(
+            engine, microphone=mic,
+            on_wake=self._on_wake_detected,
+            on_error=self._on_wake_error,
+        )
+        if not self.wake_listener.start():
+            self.wake_listener = None
+            if self.tray is not None:
+                self.tray.act_wake_word.setChecked(False)
+            return False
+        log.info("wake word active — phrase %r", self._wake_phrase())
+        return True
+
+    def _stop_wake_word(self) -> None:
+        listener, self.wake_listener = self.wake_listener, None
+        if listener is not None:
+            listener.stop()
+
+    def _wake_transcribe(self, audio) -> str:
+        """Transcribe a wake-word candidate with the shared Whisper model."""
+        if self.stt is None:
+            self._build_audio()
+        with self._stt_lock:
+            self.stt.load()
+            return self.stt.transcribe(
+                audio, int(self.settings.get("voice_input.sample_rate", 16000)))
+
+    def _on_wake_error(self, message: str) -> None:
+        # Worker thread — marshal to the UI thread.
+        self.ui_bridge.warning.emit("Wake word", message)
+
+    def _on_wake_detected(self) -> None:
+        # Wake-listener thread — marshal to the UI thread.
+        self.ui_bridge.wakeWord.emit()
+
+    def _wake_barge_in_enabled(self) -> bool:
+        """May the wake phrase cut the assistant off mid-sentence?"""
+        return bool(self.settings.get("wakeword.interrupt_while_speaking", True))
+
+    def _on_wake_ui(self) -> None:
+        """The phrase was heard: start an auto-stop listening session.
+
+        Works as barge-in while the assistant is speaking, unless the user
+        turned that off.
+        """
+        if self._shutting_down or not self._voice_enabled:
+            return
+        if self.state.is_in(LISTENING):
+            if self.wake_listener is not None:
+                self.wake_listener.pause()
+            return
+        if self.state.is_in(SPEAKING) and not self._wake_barge_in_enabled():
+            return
+        log.info("[WAKE] %r heard — listening", self._wake_phrase())
+        if self.wake_listener is not None:
+            self.wake_listener.pause()
+        self._interrupt_speech()
+        self._start_listening("auto_stop")
+
+    def _sync_wake_word_state(self, state: str) -> None:
+        """Decide when the wake listener may hold the microphone.
+
+        ``IDLE`` always, plus ``SPEAKING`` when barge-in is enabled (that is
+        how the phrase can cut a reply short). Capture, transcription and
+        thinking keep it paused so it never fights the pipeline or hears its
+        own TTS before the reply even starts.
+        """
+        if self.wake_listener is None:
+            return
+        if not self._voice_enabled:
+            self.wake_listener.pause()
+            return
+        if state == IDLE or (state == SPEAKING and self._wake_barge_in_enabled()):
+            self.wake_listener.resume()
+        else:
+            self.wake_listener.pause()
+
+    def _toggle_wake_word(self, checked: bool) -> None:
+        self.settings.set("wakeword.enabled", bool(checked))
+        self.settings.save()
+        if checked:
+            if self._start_wake_word():
+                self._notify("Wake word", f"Listening for “{self._wake_phrase()}”.")
+            else:
+                self.tray.act_wake_word.setChecked(False)
+        else:
+            self._stop_wake_word()
+            self._notify("Wake word", "Hands-free listening off.")
+
+    # --------------------------------------------------------- mobile bridge
+
+    def _mobile_signature(self) -> tuple:
+        """Everything the running bridge captures at construction time."""
+        raw_port = self.settings.get("mobile.port", 8765)
+        port = int(raw_port) if raw_port not in (None, "") else 8765
+        return (
+            bool(self.settings.get("mobile.enabled", False)),
+            str(self.settings.get("mobile.host", "0.0.0.0")),
+            port,
+            str(self.settings.get("mobile.token", "") or ""),
+            bool(self.settings.get("mobile.voice_enabled", True)),
+            str(self.settings.get("general.agent_name", "Luna")),
+        )
+
+    def _start_mobile_bridge(self) -> bool:
+        """Serve the phone client over the LAN when the user enabled it."""
+        if self.mobile_bridge is not None and self.mobile_bridge.running:
+            return True
+        if not bool(self.settings.get("mobile.enabled", False)):
+            self._mobile_applied = self._mobile_signature()
+            return False
+
+        from net.ws_server import LANBridge
+
+        token = str(self.settings.get("mobile.token", "") or "")
+        if not token:
+            # Generated once and persisted — the phone needs it to connect.
+            token = secrets.token_urlsafe(18)
+            self.settings.set("mobile.token", token)
+            self.settings.save()
+
+        bridge = LANBridge(
+            host=str(self.settings.get("mobile.host", "0.0.0.0")),
+            port=int(self.settings.get("mobile.port", 8765)),
+            token=token,
+            on_chat=self._on_mobile_chat,
+            agent_name=str(self.settings.get("general.agent_name", "Luna")),
+            on_audio=self._on_mobile_audio,
+            voice_enabled=bool(self.settings.get("mobile.voice_enabled", True)),
+        )
+        if not bridge.start():
+            # Remember the attempt: retrying an unchanged port on every save
+            # would only repeat the same failure notification.
+            self._mobile_applied = self._mobile_signature()
+            log.warning("mobile bridge unavailable: %s", bridge.error)
+            self._notify("Mobile bridge",
+                         f"Could not listen on port {bridge.port}: {bridge.error}")
+            return False
+
+        self.mobile_bridge = bridge
+        self._mobile_applied = self._mobile_signature()
+        self._mobile_unsubs = [
+            self.bus.subscribe(TOPIC_STATE, self._on_mobile_state),
+            self.bus.subscribe(TOPIC_TRANSCRIPT, self._on_mobile_transcript),
+            self.bus.subscribe(TOPIC_TTS_AMPLITUDE, self._on_mobile_amplitude),
+        ]
+        self._notify("Mobile bridge", f"Connect from the phone: {bridge.connection_url()}")
+        return True
+
+    def _stop_mobile_bridge(self) -> None:
+        for unsubscribe in self._mobile_unsubs:
+            try:
+                unsubscribe()
+            except Exception:  # noqa: BLE001
+                pass
+        self._mobile_unsubs = []
+        bridge, self.mobile_bridge = self.mobile_bridge, None
+        if bridge is not None:
+            bridge.stop()
+
+    def _apply_mobile_settings(self) -> None:
+        """Restart the bridge only when something it captured changed.
+
+        Saving unrelated settings (voice, TTS engine, appearance…) must not
+        drop the phones that are connected right now.
+        """
+        if self._mobile_signature() == self._mobile_applied:
+            return
+        self._stop_mobile_bridge()
+        self._start_mobile_bridge()
+
+    def _open_pair_dialog(self) -> None:
+        """Show the QR code the phone scans (bridge URL + token)."""
+        bridge = self.mobile_bridge
+        if bridge is None or not bridge.running:
+            if bool(self.settings.get("mobile.enabled", False)):
+                self._notify("Pair a phone",
+                             "The LAN bridge is not running — check the port "
+                             "and the log, then try again.")
+            else:
+                self._notify("Pair a phone",
+                             "Enable the mobile bridge first: set "
+                             "mobile.enabled to true in config.json.")
+            return
+        PairPhoneDialog(bridge.connection_url()).exec()
+
+    def _on_mobile_state(self, _topic: str, payload) -> None:
+        bridge = self.mobile_bridge
+        if bridge is not None:
+            bridge.broadcast({"type": "state", "state": str(payload)})
+
+    def _on_mobile_transcript(self, _topic: str, payload) -> None:
+        bridge = self.mobile_bridge
+        if bridge is None or not isinstance(payload, dict):
+            return
+        bridge.broadcast({
+            "type": "transcript",
+            "role": payload.get("role", "user"),
+            "text": payload.get("text", ""),
+            "final": bool(payload.get("final", True)),
+        })
+
+    def _on_mobile_amplitude(self, _topic: str, payload) -> None:
+        # The TTS amplitude callback fires very often (speaker callback rate);
+        # 20 updates/s is plenty for a mouth animation and keeps the LAN quiet.
+        bridge = self.mobile_bridge
+        if bridge is None or not isinstance(payload, dict):
+            return
+        now = time.monotonic()
+        if now - self._mobile_amplitude_at < 0.05:
+            return
+        self._mobile_amplitude_at = now
+        try:
+            level = float(payload.get("level", 0.0))
+        except (TypeError, ValueError):
+            return
+        bridge.broadcast({"type": "amplitude", "level": level})
+
+    def _on_mobile_chat(self, text: str) -> None:
+        """Called on the bridge loop thread — never block it."""
+        if self._shutting_down:
+            return
+        threading.Thread(target=self._run_mobile_chat, args=(text,),
+                         name="mobile-chat", daemon=True).start()
+
+    def _run_mobile_chat(self, text: str) -> None:
+        """Answer a phone message in text only (the room may be quiet)."""
+        bridge = self.mobile_bridge
+        log.info("[MOBILE] %s", text)
+        try:
+            self._answer_mobile(text)
+        except Exception as exc:  # noqa: BLE001 - report, don't kill the thread
+            log.warning("mobile chat failed: %s", exc)
+            if bridge is not None:
+                bridge.broadcast({"type": "error", "message": str(exc)})
+
+    def _answer_mobile(self, text: str) -> str:
+        """Shared phone path: echo the user turn, answer as text only."""
+        self.bus.publish(TOPIC_TRANSCRIPT, {"final": True, "text": text,
+                                            "role": "user"})
+        self.memory.add_message("user", text)
+        reply = self.agent.run(text)
+        self.memory.add_message("assistant", reply)
+        bridge = self.mobile_bridge
+        if bridge is not None:
+            bridge.broadcast({"type": "reply", "text": reply})
+        return reply
+
+    def _on_mobile_audio(self, pcm: bytes, sample_rate: int, channels: int) -> None:
+        """Called on the bridge loop thread — transcribe off it."""
+        if self._shutting_down:
+            return
+        threading.Thread(target=self._run_mobile_audio,
+                         args=(pcm, sample_rate, channels),
+                         name="mobile-voice", daemon=True).start()
+
+    @staticmethod
+    def _pcm_to_float(pcm: bytes, channels: int):
+        """Little-endian PCM16 → mono float32 in [-1, 1] for Whisper."""
+        import numpy as np
+
+        samples = np.frombuffer(pcm, dtype="<i2")
+        if channels > 1:
+            usable = (samples.size // channels) * channels
+            if usable:
+                samples = samples[:usable].reshape(-1, channels).mean(axis=1)
+        return samples.astype(np.float32) / 32768.0
+
+    def _run_mobile_audio(self, pcm: bytes, sample_rate: int,
+                          channels: int) -> None:
+        """Transcribe a finished phone utterance, then answer it like chat."""
+        bridge = self.mobile_bridge
+
+        def send(payload: dict) -> None:
+            if bridge is not None:
+                bridge.broadcast(payload)
+
+        send({"type": "voice", "status": "transcribing"})
+        try:
+            audio = self._pcm_to_float(pcm, channels)
+            if self.stt is None:
+                # Phone-only use: no need to build the mic/VAD/TTS stack.
+                self.stt = self._create_stt()
+            with self._stt_lock:
+                self.stt.load()
+                text = self.stt.transcribe(audio, sample_rate)
+        except Exception as exc:  # noqa: BLE001 - report to the phone
+            log.warning("mobile voice failed: %s", exc)
+            send({"type": "error",
+                  "message": f"Speech recognition failed: {exc}"})
+            send({"type": "voice", "status": "done"})
+            return
+        text = (text or "").strip()
+        if not text:
+            send({"type": "error",
+                  "message": "I didn't catch that — please try again."})
+            send({"type": "voice", "status": "done"})
+            return
+        log.info("[MOBILE VOICE] %s", text)
+        try:
+            self._answer_mobile(text)
+        except Exception as exc:  # noqa: BLE001
+            send({"type": "error", "message": str(exc)})
+        finally:
+            send({"type": "voice", "status": "done"})
 
     # ------------------------------------------------------------- hotkeys
 
@@ -751,9 +1281,11 @@ class VoiceAgentApplication(QApplication):
             self._set_state(TRANSCRIBING)
             if self.stt is None:
                 raise RuntimeError("STT not available")
-            self.stt.load()
-            transcript = self.stt.transcribe(audio, sample_rate)
-            self.bus.publish(TOPIC_TRANSCRIPT, {"final": True, "text": transcript})
+            with self._stt_lock:
+                self.stt.load()
+                transcript = self.stt.transcribe(audio, sample_rate)
+            self.bus.publish(TOPIC_TRANSCRIPT, {"final": True, "text": transcript,
+                                                "role": "user"})
             log.info("[USER] %s", transcript)
             if not transcript.strip():
                 self._finish_turn(continuous)
@@ -764,7 +1296,12 @@ class VoiceAgentApplication(QApplication):
             def on_sentence(sentence: str) -> None:
                 if self.tts_manager is not None and self.state.is_in(THINKING, SPEAKING):
                     self._set_state(SPEAKING)
+                    # Face follows the words, not just the speaking state.
+                    self.ui_bridge.emotionChanged.emit(sentence)
                     log.info("[KOKORO SPEAKING] %s", sentence)
+                    self.bus.publish(TOPIC_TRANSCRIPT, {"final": False,
+                                                        "text": sentence,
+                                                        "role": "assistant"})
                     self.tts_manager.speak(sentence)
 
             final = self.agent.run(transcript, on_sentence=on_sentence)
@@ -835,6 +1372,7 @@ class VoiceAgentApplication(QApplication):
             self.widget.set_state(new)
         if self.character:
             self.character.set_state(new)
+        self._sync_wake_word_state(new)
         if new == SPEAKING:
             self.bus.publish(TOPIC_TTS_STARTED)
 
@@ -850,6 +1388,56 @@ class VoiceAgentApplication(QApplication):
     def _on_amplitude_ui(self, level: float) -> None:
         if self.character:
             self.character.set_mouth_level(level)
+
+    def _on_emotion_ui(self, sentence: str) -> None:
+        """Pick a facial emotion from the sentence about to be spoken."""
+        if self.character is not None:
+            setter = getattr(self.character, "set_emotion", None)
+            if callable(setter):
+                setter(emotion_for_text(sentence))
+
+    # --------------------------------------------------------------- timers
+
+    def _poll_timers(self) -> None:
+        if self._shutting_down:
+            return
+        for timer in self.timers.pop_due():
+            message = (f"Reminder: {timer.label}" if timer.label
+                       else f"Your {humanize(timer.seconds)} timer is done.")
+            log.info("[TIMER] %s", message)
+            self._notify("Timer", message)
+            self._speak_notice(message)
+
+    def _speak_notice(self, text: str) -> None:
+        """Speak outside a conversation turn (a due timer).
+
+        The state machine has no idle->speaking edge, so a notice borrows
+        THINKING->SPEAKING only when the app is idle. While the user is
+        listening or the agent is mid-reply the notice is spoken without
+        touching the state, so it can never hijack a session.
+        """
+        try:
+            if self.tts_manager is None:
+                self._build_audio()
+        except Exception:  # noqa: BLE001 - a missing TTS must not kill the timer
+            log.exception("TTS unavailable for timer notice")
+            return
+        if self.tts_manager is None:
+            return
+        was_idle = self.state.is_in(IDLE)
+        if was_idle:
+            self._set_state(THINKING)
+            self._set_state(SPEAKING)
+        self.tts_manager.speak(text)
+        if was_idle:
+            QTimer.singleShot(250, self._notice_return_to_idle)
+
+    def _notice_return_to_idle(self) -> None:
+        if self.tts_manager is not None and self.tts_manager.is_busy():
+            QTimer.singleShot(250, self._notice_return_to_idle)
+            return
+        if self.state.is_in(SPEAKING):
+            self._set_state(IDLE)
 
     # -------------------------------------------------------------- testing
 

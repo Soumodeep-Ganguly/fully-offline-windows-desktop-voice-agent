@@ -48,6 +48,36 @@ HAND_POSES = {
     "ERROR": ((0.22, 0.48), (0.78, 0.48)),          # hands raised, worried
 }
 
+# --------------------------------------------------------------- emotions
+
+EMOTIONS = ("neutral", "happy", "sad", "surprised", "curious")
+
+_EMOTION_HINTS: dict[str, tuple[str, ...]] = {
+    "surprised": ("wow", "whoa", "oh my", "really?", "unexpected",
+                  "surprising", "no way", "guess what"),
+    "sad": ("sorry", "unfortunately", "sad", "failed", "couldn't",
+            "could not", "can't", "cannot", "unable", "not found",
+            "no matching", "that didn't work"),
+    "happy": ("great", "awesome", "perfect", "nice", "glad", "happy",
+              "congratulation", "welcome", "absolutely", "of course",
+              "sure thing", "good news", "success", "done", "it's open",
+              "saved", "copied"),
+}
+
+
+def emotion_for_text(text: str) -> str:
+    """Cheap keyword read of a spoken sentence -> facial emotion.
+
+    Deliberately dependency-free: no model call, no allocation beyond a
+    lower() of one sentence, so it is safe to run per streamed sentence.
+    """
+    lowered = (text or "").lower()
+    for name in ("surprised", "sad", "happy"):
+        if any(hint in lowered for hint in _EMOTION_HINTS[name]):
+            return name
+    return "neutral"
+
+
 # ------------------------------------------------------------- character
 #                                                    presets (the waifus)
 
@@ -91,16 +121,31 @@ DEFAULT_CHARACTER = "luna"
 
 
 class CharacterAnimator:
-    """State + smoothed mouth level -> animation parameters. No Qt."""
+    """State + mouth level + emotion + gaze -> animation parameters. No Qt.
+
+    Everything the painter needs is a pure function of this object, so the
+    whole character can be unit-tested without a window or an audio device.
+    """
+
+    BLINK_DURATION = 0.15
 
     def __init__(self) -> None:
         self.state = "IDLE"
         self.t = 0.0                       # seconds since start
+        self.state_age = 0.0               # seconds in the current state
         self._mouth_target = 0.0
         self.mouth = 0.0                   # smoothed 0..1
         self._blink_in = random.uniform(2.0, 6.0)   # seconds to next blink
         self._blink_left = 0.0             # >0 while blinking
+        self._blink_again = 0.0            # delay before a double blink
+        self._double_done = False
         self.hands = HAND_POSES["IDLE"]    # eased toward HAND_POSES[state]
+        self.emotion = "neutral"
+        self._emotion_left = 0.0           # seconds until it fades back
+        self._emotion_w = 0.0              # eased 0..1 intensity
+        self._gaze_target = (0.0, 0.0)
+        self.gaze_xy = (0.0, 0.0)          # eased cursor gaze
+        self._tilt = 0.0                   # eased head tilt, degrees
 
     # ------------------------------------------------------------- inputs
 
@@ -108,6 +153,7 @@ class CharacterAnimator:
         if state == self.state:
             return
         self.state = state
+        self.state_age = 0.0
         if state != "SPEAKING":
             self._mouth_target = 0.0
 
@@ -117,22 +163,61 @@ class CharacterAnimator:
             return
         self._mouth_target = max(0.0, min(1.0, float(level) * 4.0))
 
+    def set_emotion(self, emotion: str, seconds: float = 7.0) -> bool:
+        """Show an emotion for ``seconds``, then drift back to neutral."""
+        if emotion not in EMOTIONS:
+            return False
+        self.emotion = emotion
+        self._emotion_left = 0.0 if emotion == "neutral" else max(0.5, float(seconds))
+        if emotion == "neutral":
+            self._emotion_w = 0.0
+        return True
+
+    def set_gaze(self, x: float, y: float) -> None:
+        """Aim the eyes at a point, normalized -1..1 (x right, y down).
+
+        The widget feeds this from the mouse cursor; anything outside the
+        range is clamped so the eyes never roll out of their sockets.
+        """
+        self._gaze_target = (
+            max(-1.0, min(1.0, float(x))),
+            max(-1.0, min(1.0, float(y))),
+        )
+
     # -------------------------------------------------------------- tick
 
     def tick(self, dt: float = 0.033) -> None:
         self.t += dt
+        self.state_age += dt
         # Decay toward closed even if no zero-level events arrive between
         # sentences, then apply smoothing.
         self._mouth_target *= 0.90
         self.mouth = smooth_level(self.mouth, self._mouth_target)
 
-        if self._blink_left > 0.0:
-            self._blink_left -= dt
+        self._tick_blink(dt)
+        self._tick_emotion(dt)
+
+        # Cursor gaze eases in; the state pose supplies the base direction.
+        gx, gy = self._gaze_target
+        cx_, cy_ = self.gaze_xy
+        self.gaze_xy = (cx_ + (gx - cx_) * 0.18, cy_ + (gy - cy_) * 0.18)
+
+        # Head tilt: a different lean per state, plus a wobble while speaking.
+        if self.state == "SPEAKING":
+            tilt_target = math.sin(self.t * 2.2) * 3.0
         else:
-            self._blink_in -= dt
-            if self._blink_in <= 0.0:
-                self._blink_left = 0.15
-                self._blink_in = random.uniform(2.0, 6.0)
+            tilt_target = {
+                "LISTENING": -6.0,          # head cocked, listening
+                "TRANSCRIBING": 4.0,
+                "THINKING": 7.0,            # tilted up and to the side
+                "EXECUTING_TOOL": -3.0,
+                "ERROR": 2.0,
+            }.get(self.state, 0.0)
+        if self.emotion == "curious":
+            tilt_target += 7.0 * self._emotion_w
+        elif self.emotion == "sad":
+            tilt_target -= 5.0 * self._emotion_w
+        self._tilt += (tilt_target - self._tilt) * 0.12
 
         # Ease hands toward this state's pose.
         target_l, target_r = HAND_POSES.get(self.state, HAND_POSES["IDLE"])
@@ -140,16 +225,74 @@ class CharacterAnimator:
         ease = lambda cur, tgt: tuple(c + (n - c) * 0.12 for c, n in zip(cur, tgt))
         self.hands = (ease(hl, target_l), ease(hr, target_r))
 
+    def _tick_blink(self, dt: float) -> None:
+        """Blink every few seconds; occasionally twice in a row."""
+        if self._blink_left > 0.0:
+            self._blink_left -= dt
+            if (self._blink_left <= 0.0 and not self._double_done
+                    and random.random() < 0.22):
+                self._blink_again = 0.09
+                self._double_done = True
+        elif self._blink_again > 0.0:
+            self._blink_again -= dt
+            if self._blink_again <= 0.0:
+                self._blink_left = self.BLINK_DURATION - 0.01
+        else:
+            self._blink_in -= dt
+            if self._blink_in <= 0.0:
+                self._blink_left = self.BLINK_DURATION
+                self._blink_in = random.uniform(2.0, 6.0)
+                self._double_done = False
+
+    def _tick_emotion(self, dt: float) -> None:
+        if self.emotion != "neutral":
+            self._emotion_left = max(0.0, self._emotion_left - dt)
+        target = 1.0 if self._emotion_left > 0.0 else 0.0
+        self._emotion_w = max(0.0, min(1.0, self._emotion_w + (target - self._emotion_w) * 0.08))
+        if target == 0.0 and self._emotion_w < 0.01:
+            self._emotion_w = 0.0
+            self.emotion = "neutral"
+
     # ------------------------------------------------------------ outputs
 
     def mouth_open(self) -> float:
         return self.mouth
 
+    def mouth_shape(self) -> float:
+        """0..1 vowel variety: 0 = wide/flat, 1 = tall/rounded."""
+        if self.state != "SPEAKING":
+            return 0.5
+        return 0.5 + 0.5 * math.sin(self.t * 7.3)
+
+    def mouth_curve(self) -> float:
+        """-1 (frown) .. +1 (big smile) for the closed-mouth shape."""
+        weight = self._emotion_w
+        curve = 0.15
+        if self.emotion == "happy":
+            curve = 0.15 + 0.85 * weight
+        elif self.emotion == "sad":
+            curve = 0.15 - 1.0 * weight
+        elif self.emotion == "surprised":
+            curve = 0.35 * weight
+        elif self.emotion == "curious":
+            curve = 0.30 * weight
+        if self.state == "SPEAKING":
+            curve += math.sin(self.t * 3.0) * 0.12
+        return max(-1.0, min(1.0, curve))
+
+    def emotion_weight(self) -> float:
+        return self._emotion_w
+
+    def happy_eyes(self) -> bool:
+        """Closed "^ ^" eyes are the strongest happy cue we can paint."""
+        return self.emotion == "happy" and self._emotion_w > 0.55
+
     def eye_open(self) -> float:
         """0..1 lid opening (blinks squash it briefly)."""
         if self._blink_left <= 0.0:
             return 1.0
-        phase = math.sin(math.pi * min(1.0, max(0.0, self._blink_left / 0.15)))
+        span = self.BLINK_DURATION
+        phase = math.sin(math.pi * min(1.0, max(0.0, self._blink_left / span)))
         return max(0.08, 1.0 - 0.92 * phase)
 
     def breath(self) -> float:
@@ -160,8 +303,22 @@ class CharacterAnimator:
         """Slow side-to-side sway, also drives hair swing."""
         return math.sin(self.t * 1.1)
 
+    def head_tilt(self) -> float:
+        """Degrees to rotate the head by — lean plus a speaking nod."""
+        nod = 0.0
+        if self.state == "SPEAKING":
+            nod = math.sin(self.t * 6.0) * 2.4 * self.mouth
+        return self._tilt + nod
+
+    def head_bob(self) -> float:
+        """Vertical head offset in unscaled pixels, so speech has weight."""
+        bob = math.sin(self.t * 1.8) * 0.9
+        if self.state == "SPEAKING":
+            bob += math.sin(self.t * 5.0) * 1.6 * self.mouth
+        return bob
+
     def look(self) -> tuple[float, float]:
-        """Gaze offset (-1..1, x right / y down) per state."""
+        """Gaze offset (-1..1, x right / y down): state pose + cursor."""
         table = {
             "LISTENING": (0.0, 0.25),          # attentive, slightly down
             "TRANSCRIBING": (0.35, -0.4),
@@ -169,12 +326,27 @@ class CharacterAnimator:
             "EXECUTING_TOOL": (0.3, 0.0),
             "ERROR": (0.0, 0.1),
         }
-        return table.get(self.state, (0.0, 0.0))
+        base_x, base_y = table.get(self.state, (0.0, 0.0))
+        gx, gy = self.gaze_xy
+        return (max(-1.0, min(1.0, base_x + gx * 0.65)),
+                max(-1.0, min(1.0, base_y + gy * 0.65)))
 
     def brow_raise(self) -> float:
         """>0 surprised/thinking, <0 worried."""
-        return {"THINKING": 0.5, "EXECUTING_TOOL": 0.7,
+        base = {"THINKING": 0.5, "EXECUTING_TOOL": 0.7,
                 "ERROR": -0.6}.get(self.state, 0.0)
+        base += {"surprised": 1.0, "sad": -0.35, "happy": 0.15,
+                 "curious": 0.45}.get(self.emotion, 0.0) * self._emotion_w
+        return base
+
+    def blush(self) -> float:
+        """0..1 cheek redness — emotions make it visible."""
+        level = 0.35 if self.state != "IDLE" else 0.15
+        if self.emotion == "happy":
+            level += 0.55 * self._emotion_w
+        elif self.emotion == "sad":
+            level -= 0.10 * self._emotion_w
+        return max(0.0, min(1.0, level))
 
 
 # ---------------------------------------------------------------- painting
@@ -249,6 +421,9 @@ def _draw_dress(painter: QPainter, preset: dict, cx: float,
                  cx - half_top, body_top)
     dress.closeSubpath()
     painter.fillPath(dress, QBrush(grad))
+    # drawPath() fills with the *current* brush — clear it or the outline
+    # pass would repaint the dress in whatever colour was set last.
+    painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.setPen(QPen(OUTLINE, 1.2))
     painter.drawPath(dress)
     # frill hem: a row of scallops along the bottom edge
@@ -267,9 +442,29 @@ def _draw_dress(painter: QPainter, preset: dict, cx: float,
 def _draw_eye(painter: QPainter, ex: float, ey: float,
               rx: float, ry: float, eye_color: str,
               openness: float, look_x: float, side: float,
-              s: float, lash_color: str) -> None:
+              s: float, lash_color: str, happy: bool = False) -> None:
     """One large anime eye: gradient iris, pupil, dual highlights,
-    lash line with outer spike, and a soft lower lid."""
+    lash line with outer spike, and a soft lower lid.
+
+    ``happy`` swaps in the closed "^" eye used for joy — it reads far
+    more clearly at widget size than a bigger pupil.
+    """
+    if happy and openness > 0.5:
+        pen = QPen(QColor(lash_color), 2.6 * s,
+                   Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        arc = QPainterPath()
+        arc.moveTo(ex - rx * 1.05, ey + ry * 0.30)
+        arc.quadTo(ex, ey - ry * 1.15, ex + rx * 1.05, ey + ry * 0.30)
+        painter.drawPath(arc)
+        lower = QColor(lash_color)
+        lower.setAlpha(120)
+        painter.setPen(QPen(lower, 1.1 * s, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(ex - rx * 0.45, ey + ry * 0.85),
+                         QPointF(ex + rx * 0.45, ey + ry * 0.85))
+        return
     if openness <= 0.12:
         # closed/blinking: a gentle downward curve
         pen = QPen(QColor(lash_color), 2.0 * s)
@@ -323,92 +518,22 @@ def _draw_eye(painter: QPainter, ex: float, ey: float,
                      QPointF(ex + rx * 0.7, ey + ry * 1.05))
 
 
-def paint_character(painter: QPainter, a: CharacterAnimator,
-                    preset: dict, w: int, h: int) -> None:
-    """Paint one frame of the character described by ``preset``."""
-    from ui.styles import STATE_COLORS
+def _paint_head(painter: QPainter, a: CharacterAnimator, preset: dict,
+                head: QPointF, head_r: float, s: float, accent: QColor,
+                style: str) -> None:
+    """Everything above the collar: hair, ears, face and expression.
 
-    style = preset.get("style", "twin_tails")
-    s = w / CHAR_W
-    breath = a.breath()
+    Drawn in the head's own (already transformed) space so the caller can
+    tilt it around the neck in one go.
+    """
     sway = a.sway()
-    cx = w / 2 + sway * 2.0 * s
-
-    accent_hex = STATE_COLORS.get(a.state, STATE_COLORS["IDLE"])[0]
-    accent = QColor(accent_hex)
-
-    head_r = 34.0 * s
-    head = QPointF(cx, 58.0 * s + breath * 2.0 * s)
-
-    # ---------------------------------------------------------- back hair
-    painter.fillPath(_hair_back_path(style, head, head_r, h, s),
-                     QColor(preset["hair_dark"]))
-    _draw_side_tails(painter, style, preset, head, head_r, s, sway, breath)
-
-    # ------------------------------------------------------------ neck
-    neck_w = head_r * 0.30
-    neck = QPainterPath()
-    neck.addRoundedRect(QRectF(head.x() - neck_w / 2,
-                               head.y() + head_r * 0.72,
-                               neck_w, head_r * 0.55),
-                        2.0 * s, 2.0 * s)
-    painter.fillPath(neck, QColor(SKIN_SHADE))
-
-    # ------------------------------------------------------------ body
-    body_top = 92.0 * s
-    body_h = h - body_top - 8.0 * s + breath * 2.0 * s
-    half_top, half_bot = 23.0 * s, 37.0 * s
-    _draw_dress(painter, preset, cx, body_top, body_h, half_top, half_bot, s)
-
-    # soft shadow under the chin
-    shadow = QPainterPath()
-    shadow.addEllipse(QPointF(cx, body_top + 4.0 * s),
-                      head_r * 0.55, 5.0 * s)
-    shade = QColor("#000000")
-    shade.setAlpha(45)
-    painter.fillPath(shadow, shade)
-
-    # white collar
-    collar_w = half_top * 1.5
-    collar = QPainterPath()
-    collar.addEllipse(QPointF(cx, body_top + 1.0 * s),
-                      collar_w / 2, 6.0 * s)
-    painter.fillPath(collar, QColor("#efeaff"))
-
-    # arms (behind the head, in front of the dress)
-    shoulder_y = body_top + 12.0 * s
-    hand_l = QPointF(a.hands[0][0] * w, a.hands[0][1] * h)
-    hand_r = QPointF(a.hands[1][0] * w, a.hands[1][1] * h)
-    sleeve_pen = QPen(QColor(preset["dress_top"]), 9.0 * s)
-    sleeve_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(Qt.PenStyle.NoPen)
-    for shoulder_x, hand in ((cx - half_top + 4.0 * s, hand_l),
-                             (cx + half_top - 4.0 * s, hand_r)):
-        painter.save()
-        painter.setPen(sleeve_pen)
-        painter.drawLine(QPointF(shoulder_x, shoulder_y), hand)
-        painter.restore()
-        palm = QPainterPath()
-        palm.addEllipse(hand, 6.5 * s, 6.5 * s)
-        painter.fillPath(palm, QColor(SKIN))
-
-    # bow under the collar (accent colored = agent state)
-    bow_y = body_top + 8.0 * s
-    for side in (-1.0, 1.0):
-        wing = QPainterPath()
-        wing.moveTo(cx, bow_y)
-        wing.lineTo(cx + side * 9.0 * s, bow_y - 5.0 * s)
-        wing.lineTo(cx + side * 9.0 * s, bow_y + 5.0 * s)
-        wing.closeSubpath()
-        painter.fillPath(wing, accent)
-    knot = QPainterPath()
-    knot.addEllipse(QPointF(cx, bow_y), 3.2 * s, 3.2 * s)
-    painter.fillPath(knot, accent.lighter(140))
-
-    # ------------------------------------------------------------ head
     skin = QPainterPath()
     skin.addEllipse(head, head_r, head_r * 0.98)
     painter.fillPath(skin, QColor(SKIN))
+    # Same trap as the dress: without NoBrush the outline pass would flood
+    # the face with the previous brush (a translucent dress tint), which is
+    # what made the character look muddy.
+    painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.setPen(QPen(OUTLINE, 1.2))
     painter.drawPath(skin)
 
@@ -492,20 +617,34 @@ def paint_character(painter: QPainter, a: CharacterAnimator,
     # ---- face
     look_x, look_y = a.look()
     openness = a.eye_open()
+    weight = a.emotion_weight()
+    if a.emotion == "sad":
+        lid = 1.0 - 0.18 * weight          # half-lidded, droopy
+    elif a.emotion == "surprised":
+        lid = 1.0 + 0.12 * weight          # wide eyes
+    else:
+        lid = 1.0
     eye_dx = head_r * 0.42
     eye_dy = head_r * 0.10
     lash = preset.get("lash", preset["hair_dark"])
+    happy = a.happy_eyes()
     for side in (-1.0, 1.0):
         ex = head.x() + side * eye_dx + look_x * head_r * 0.09
         ey = head.y() + eye_dy + look_y * head_r * 0.12
         _draw_eye(painter, ex, ey,
-                  head_r * 0.145, head_r * 0.30 * openness,
-                  preset["eye"], openness, look_x, side, s, lash)
+                  head_r * 0.145, head_r * 0.30 * openness * lid,
+                  preset["eye"], openness, look_x, side, s, lash, happy)
 
-    # brows
+    # brows — the single strongest emotion cue after the mouth
     brow_raise = a.brow_raise()
     brow_y = head.y() - head_r * 0.20 - brow_raise * head_r * 0.10
     tilt = 0.16 if a.state == "ERROR" else 0.03
+    if a.emotion == "sad":
+        tilt = -0.26 * weight              # inner ends up = worried
+    elif a.emotion == "surprised":
+        tilt = 0.0
+    elif a.emotion == "curious":
+        tilt = 0.12 * weight
     brow_pen = QPen(QColor(lash), 2.0 * s)
     brow_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     painter.setPen(brow_pen)
@@ -516,26 +655,30 @@ def paint_character(painter: QPainter, a: CharacterAnimator,
             QPointF(bx + head_r * 0.13, brow_y))
 
     # blush
-    blush_a = 52 if a.state != "IDLE" else 32
+    blush_a = int(28 + 92 * a.blush())
     for side in (-1.0, 1.0):
         bl = QPainterPath()
         bl.addEllipse(QPointF(head.x() + side * head_r * 0.58,
                               head.y() + head_r * 0.34),
                       head_r * 0.13, head_r * 0.075)
         color = QColor("#ef8b8b")
-        color.setAlpha(blush_a)
+        color.setAlpha(max(0, min(255, blush_a)))
         painter.fillPath(bl, color)
 
     # ---- mouth (driven by live audio amplitude while SPEAKING)
     mo = a.mouth_open()
+    curve = a.mouth_curve()
+    shape = a.mouth_shape()
     mouth_y = head.y() + head_r * 0.48
-    mw = head_r * (0.20 + 0.10 * mo)
-    mh = max(1.2 * s, head_r * (0.04 + 0.34 * mo))
+    mw = head_r * (0.20 + 0.10 * mo) * (0.92 + 0.16 * shape)
+    mh = max(1.2 * s, head_r * (0.04 + 0.34 * mo) * (1.18 - 0.30 * shape))
     if mo < 0.08:
         smile = QPainterPath()
-        smile.moveTo(head.x() - mw / 2, mouth_y)
-        smile.quadTo(head.x(), mouth_y + head_r * 0.10,
-                     head.x() + mw / 2, mouth_y)
+        lift = head_r * 0.05 * max(0.0, curve)
+        smile.moveTo(head.x() - mw / 2, mouth_y - lift)
+        smile.quadTo(head.x(), mouth_y + head_r * 0.10 * curve,
+                     head.x() + mw / 2, mouth_y - lift)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor("#8a4a5c"), 2.0 * s,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawPath(smile)
@@ -549,6 +692,101 @@ def paint_character(painter: QPainter, a: CharacterAnimator,
                           mw * 0.30, mh * 0.30)
         tcol = QColor("#d96a80")
         painter.fillPath(tongue, tcol)
+
+
+def paint_character(painter: QPainter, a: CharacterAnimator,
+                    preset: dict, w: int, h: int) -> None:
+    """Paint one frame of the character described by ``preset``."""
+    from ui.styles import STATE_COLORS
+
+    style = preset.get("style", "twin_tails")
+    s = w / CHAR_W
+    breath = a.breath()
+    sway = a.sway()
+    cx = w / 2 + sway * 2.0 * s
+
+    accent_hex = STATE_COLORS.get(a.state, STATE_COLORS["IDLE"])[0]
+    accent = QColor(accent_hex)
+
+    head_r = 34.0 * s
+    head = QPointF(cx, 58.0 * s + breath * 2.0 * s + a.head_bob() * s)
+
+    # ---------------------------------------------------------- back hair
+    painter.fillPath(_hair_back_path(style, head, head_r, h, s),
+                     QColor(preset["hair_dark"]))
+    _draw_side_tails(painter, style, preset, head, head_r, s, sway, breath)
+
+    # ------------------------------------------------------------ neck
+    neck_w = head_r * 0.30
+    neck = QPainterPath()
+    neck.addRoundedRect(QRectF(head.x() - neck_w / 2,
+                               head.y() + head_r * 0.72,
+                               neck_w, head_r * 0.55),
+                        2.0 * s, 2.0 * s)
+    painter.fillPath(neck, QColor(SKIN_SHADE))
+
+    # ------------------------------------------------------------ body
+    body_top = 92.0 * s
+    body_h = h - body_top - 8.0 * s + breath * 2.0 * s
+    half_top, half_bot = 23.0 * s, 37.0 * s
+    _draw_dress(painter, preset, cx, body_top, body_h, half_top, half_bot, s)
+
+    # soft shadow under the chin
+    shadow = QPainterPath()
+    shadow.addEllipse(QPointF(cx, body_top + 4.0 * s),
+                      head_r * 0.55, 5.0 * s)
+    shade = QColor("#000000")
+    shade.setAlpha(45)
+    painter.fillPath(shadow, shade)
+
+    # white collar
+    collar_w = half_top * 1.5
+    collar = QPainterPath()
+    collar.addEllipse(QPointF(cx, body_top + 1.0 * s),
+                      collar_w / 2, 6.0 * s)
+    painter.fillPath(collar, QColor("#efeaff"))
+
+    # arms (behind the head, in front of the dress)
+    shoulder_y = body_top + 12.0 * s
+    hand_l = QPointF(a.hands[0][0] * w, a.hands[0][1] * h)
+    hand_r = QPointF(a.hands[1][0] * w, a.hands[1][1] * h)
+    sleeve_pen = QPen(QColor(preset["dress_top"]), 9.0 * s)
+    sleeve_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(Qt.PenStyle.NoPen)
+    for shoulder_x, hand in ((cx - half_top + 4.0 * s, hand_l),
+                             (cx + half_top - 4.0 * s, hand_r)):
+        painter.save()
+        painter.setPen(sleeve_pen)
+        painter.drawLine(QPointF(shoulder_x, shoulder_y), hand)
+        painter.restore()
+        palm = QPainterPath()
+        palm.addEllipse(hand, 6.5 * s, 6.5 * s)
+        painter.fillPath(palm, QColor(SKIN))
+
+    # bow under the collar (accent colored = agent state)
+    bow_y = body_top + 8.0 * s
+    for side in (-1.0, 1.0):
+        wing = QPainterPath()
+        wing.moveTo(cx, bow_y)
+        wing.lineTo(cx + side * 9.0 * s, bow_y - 5.0 * s)
+        wing.lineTo(cx + side * 9.0 * s, bow_y + 5.0 * s)
+        wing.closeSubpath()
+        painter.fillPath(wing, accent)
+    knot = QPainterPath()
+    knot.addEllipse(QPointF(cx, bow_y), 3.2 * s, 3.2 * s)
+    painter.fillPath(knot, accent.lighter(140))
+
+    # ------------------------------------------------------------ head
+    # The whole head (hair, face, expression) is one group so it can tilt
+    # around the neck — that single transform is what makes listening and
+    # thinking read as body language instead of a static portrait.
+    painter.save()
+    pivot = QPointF(head.x(), head.y() + head_r * 1.3)
+    painter.translate(pivot)
+    painter.rotate(a.head_tilt())
+    painter.translate(-pivot.x(), -pivot.y())
+    _paint_head(painter, a, preset, head, head_r, s, accent, style)
+    painter.restore()
 
     # ---- state diamond floating above the head
     pulse = 0.5 + 0.5 * math.sin(a.t * 3.0)
@@ -661,9 +899,29 @@ class CharacterWidget(QWidget):
     def set_mouth_level(self, level: float) -> None:
         self.animator.set_mouth_level(level)
 
+    def set_emotion(self, emotion: str, seconds: float = 7.0) -> bool:
+        """Show a facial emotion ("happy", "sad", "surprised", ...)."""
+        return self.animator.set_emotion(emotion, seconds)
+
+    def aim_gaze_at(self, global_point) -> None:
+        """Turn the eyes toward an absolute screen position (the cursor).
+
+        Normalized over roughly one head-height of travel, so the eyes
+        track nearby movement without spinning wildly across the screen.
+        """
+        s = self._scale()
+        head_x = self.x() + self.width() / 2
+        head_y = self.y() + 58.0 * s
+        reach = 240.0 * s
+        self.animator.set_gaze((global_point.x() - head_x) / reach,
+                               (global_point.y() - head_y) / reach)
+
     # ----------------------------------------------------------- animation
 
     def _tick(self) -> None:
+        from PySide6.QtGui import QCursor
+
+        self.aim_gaze_at(QCursor.pos())
         self.animator.tick(0.033)
         self.update()
 

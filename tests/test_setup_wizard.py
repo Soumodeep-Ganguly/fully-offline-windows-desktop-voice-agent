@@ -47,6 +47,139 @@ def test_wizard_online_mode_provider_properties(qapp, tmp_path):
     assert wizard.cloud_model == ""      # non-Ollama providers use no cloud tag
 
 
+def test_wizard_load_models_requires_a_key(qapp, tmp_path):
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    idx = wizard.cmb_provider.findData("groq")
+    wizard.cmb_provider.setCurrentIndex(idx)
+    wizard.ed_api_key.setText("   ")
+    wizard._load_models()
+    assert "Enter an API key" in wizard.lbl_model_status.text()
+    assert wizard._model_fetching is False
+
+
+def test_wizard_model_picker_is_searchable(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    wizard.cmb_provider.setCurrentIndex(
+        wizard.cmb_provider.findData("gemini"))
+    wizard._on_provider_changed()
+    combo = wizard.cmb_cloud_model
+    assert combo.isEditable()
+    completer = combo.completer()
+    assert completer.filterMode() == Qt.MatchFlag.MatchContains
+    completer.setCompletionPrefix("flash")
+    assert completer.completionCount() >= 1
+
+
+def test_wizard_test_button_requires_a_key(qapp, tmp_path):
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    wizard.cmb_provider.setCurrentIndex(
+        wizard.cmb_provider.findData("groq"))
+    wizard.ed_api_key.setText("")
+    wizard._test_provider()
+    assert "Enter an API key" in wizard.lbl_model_status.text()
+    assert wizard._health_checking is False
+
+
+def test_wizard_test_button_checks_key_and_model(qapp, tmp_path, monkeypatch):
+    import time
+
+    import ollama.providers as providers_module
+
+    calls: dict = {}
+
+    def fake_check(provider, key, model, timeout=20.0):
+        calls.update(provider=provider, key=key, model=model)
+        return True, f"{model} answered on {provider}."
+
+    monkeypatch.setattr(providers_module, "check_provider", fake_check)
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    wizard.cmb_provider.setCurrentIndex(
+        wizard.cmb_provider.findData("groq"))
+    wizard.ed_api_key.setText("gsk-test")
+    wizard.cmb_cloud_model.setCurrentText("llama-3.3-70b-versatile")
+
+    wizard._test_provider()
+    assert wizard._health_checking is True
+    assert "Testing" in wizard.lbl_model_status.text()
+    deadline = time.monotonic() + 5
+    while wizard._health_checking and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.02)
+    assert wizard._health_checking is False
+
+    assert calls == {"provider": "groq", "key": "gsk-test",
+                     "model": "llama-3.3-70b-versatile"}
+    assert "answered on groq" in wizard.lbl_model_status.text()
+    assert wizard._health_checking is False
+    assert wizard.btn_test_provider.isEnabled()
+    assert wizard.btn_load_models.isEnabled()
+
+
+def test_wizard_health_result_for_previous_provider_is_ignored(qapp, tmp_path):
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    wizard.cmb_provider.setCurrentIndex(
+        wizard.cmb_provider.findData("groq"))
+    wizard._on_health_checked({"provider": "gemini", "ok": False,
+                               "message": "bad gemini key"})
+    assert "bad gemini key" not in wizard.lbl_model_status.text()
+
+
+def test_wizard_loaded_models_fill_the_combo(qapp, tmp_path):
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    idx = wizard.cmb_provider.findData("groq")
+    wizard.cmb_provider.setCurrentIndex(idx)
+    wizard._on_models_fetched({"provider": "groq",
+                               "models": ["aaa-model", "zzz-model"]})
+    texts = [wizard.cmb_cloud_model.itemText(i)
+             for i in range(wizard.cmb_cloud_model.count())]
+    assert texts == ["aaa-model", "zzz-model"]
+    assert wizard.provider_model == "aaa-model"
+    assert "2 models" in wizard.lbl_model_status.text()
+    assert wizard.btn_load_models.isEnabled()
+
+
+def test_wizard_ignores_models_for_a_previous_provider(qapp, tmp_path):
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    wizard.cmb_provider.setCurrentIndex(
+        wizard.cmb_provider.findData("groq"))
+    before = [wizard.cmb_cloud_model.itemText(i)
+              for i in range(wizard.cmb_cloud_model.count())]
+    wizard._on_models_fetched({"provider": "gemini", "models": ["zzz"]})
+    after = [wizard.cmb_cloud_model.itemText(i)
+             for i in range(wizard.cmb_cloud_model.count())]
+    assert after == before
+
+
+def test_wizard_model_fetch_error_is_shown(qapp, tmp_path):
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    wizard.cmb_provider.setCurrentIndex(
+        wizard.cmb_provider.findData("groq"))
+    wizard._on_models_fetched({"provider": "groq", "error": "401 bad key"})
+    assert "401 bad key" in wizard.lbl_model_status.text()
+    assert wizard.btn_load_models.isEnabled()
+
+
+def test_wizard_ollama_hides_model_loading(qapp, tmp_path):
+    wizard, _ = make_wizard(tmp_path)
+    wizard.rb_online.setChecked(True)
+    wizard.cmb_provider.setCurrentIndex(
+        wizard.cmb_provider.findData("ollama"))
+    wizard._on_provider_changed()
+    assert wizard.btn_load_models.isHidden()
+    assert wizard.btn_test_provider.isHidden()
+    assert wizard.lbl_model_status.text() == ""
+
+
 def test_wizard_offline_mode_local_model(qapp, tmp_path):
     wizard, _ = make_wizard(tmp_path)
     wizard.rb_offline.setChecked(True)
@@ -88,11 +221,13 @@ def test_no_html_in_radio_labels(qapp, tmp_path):
 
 def test_model_combos_are_select_only(qapp, tmp_path):
     wizard, _ = make_wizard(tmp_path)
+    # Local/cloud Ollama models are fixed picks; the hosted provider model is
+    # editable so it can be searched (and a custom id typed).
     assert wizard.cmb_local_offline.isEditable() is False
     assert wizard.cmb_local_hybrid.isEditable() is False
     assert wizard.cmb_hybrid_cloud.isEditable() is False
     wizard.rb_online.setChecked(True)
-    assert wizard.cmb_cloud_model.isEditable() is False
+    assert wizard.cmb_cloud_model.isEditable() is True
 
 
 def test_full_walkthrough_hybrid(qapp, tmp_path):

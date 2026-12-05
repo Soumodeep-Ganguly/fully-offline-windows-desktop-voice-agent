@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from typing import Any, Callable
 
 from app.events import EventBus, TOPIC_AGENT_STATUS
@@ -46,6 +47,10 @@ class AgentRuntime:
         self.bus = bus
         self.settings = settings
         self._pending = ""
+        # One turn at a time: the desktop pipeline, phone chat and phone
+        # voice all call run() from their own threads, and a shared
+        # conversation/tool loop must never interleave two turns.
+        self._run_lock = threading.Lock()
         # Set once a cloud model returns 401 Unauthorized, so later
         # utterances skip straight to the local fallback instead of failing
         # on the cloud model every time.
@@ -97,7 +102,20 @@ class AgentRuntime:
         ``on_sentence`` is called with each speech-ready sentence as soon as
         it completes (for TTS streaming). ``on_chunk`` receives raw text
         deltas (for the transcript UI).
+
+        Turns are serialized: a phone question asked while the desktop is
+        answering waits for that turn instead of interleaving tool calls and
+        memory writes with it.
         """
+        with self._run_lock:
+            return self._run_turn(transcript, on_sentence, on_chunk)
+
+    def _run_turn(
+        self,
+        transcript: str,
+        on_sentence: Callable[[str], None] | None = None,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> str:
         tool_names = self.registry.tool_names()
         model = self._resolve_model(transcript, tool_names)
         model = self.resources.choose_model(model)
@@ -255,6 +273,11 @@ class AgentRuntime:
             if fallback:
                 return fallback
         return self.router.route(transcript, tool_names)
+
+    @property
+    def busy(self) -> bool:
+        """True while a turn is in progress (a new call would queue)."""
+        return self._run_lock.locked()
 
     def reset_cloud_fallback(self) -> None:
         """Re-allow the cloud model (e.g. after the user signs in to Ollama

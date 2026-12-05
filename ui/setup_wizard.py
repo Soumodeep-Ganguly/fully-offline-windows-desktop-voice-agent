@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from app.config import AGENT_NAME_SUGGESTIONS
 from setup.dependency_checks import DependencyStatus
+from ui.settings import make_searchable_combo
 
 
 # ---------------------------------------------------------------- check UI
@@ -206,9 +209,17 @@ class FirstRunWizard(QDialog):
     with sensible CPU-friendly defaults.
     """
 
+    # Emitted from the model-listing worker thread; Qt queues it back onto
+    # the wizard's (UI) thread.
+    models_fetched = Signal(object)
+    # Emitted from the Test button's worker thread (key + model check).
+    health_checked = Signal(object)
+
     def __init__(self, services=None, parent=None) -> None:
         super().__init__(parent)
         self.services = services  # optional: provides test_mic callback
+        self._model_fetching = False
+        self._health_checking = False
         self.setWindowTitle("LocalVoiceAgent — Setup")
         self.resize(600, 480)
 
@@ -216,6 +227,8 @@ class FirstRunWizard(QDialog):
         self.stack = QStackedWidget()
         layout.addWidget(self.stack)
         self._build_pages()
+        self.models_fetched.connect(self._on_models_fetched)
+        self.health_checked.connect(self._on_health_checked)
 
         buttons = QHBoxLayout()
         self.btn_back = QPushButton("Back")
@@ -362,7 +375,7 @@ class FirstRunWizard(QDialog):
         self.cmb_provider = QComboBox()
         from ollama.providers import PROVIDERS
 
-        self._provider_ids = ["ollama", "openrouter", "groq", "openai"]
+        self._provider_ids = ["ollama", "openrouter", "groq", "openai", "gemini"]
         for pid in self._provider_ids:
             self.cmb_provider.addItem(PROVIDERS[pid]["label"], pid)
         self.cmb_provider.currentIndexChanged.connect(self._on_provider_changed)
@@ -370,8 +383,22 @@ class FirstRunWizard(QDialog):
         v.addWidget(self.cmb_provider)
         v.addWidget(QLabel("Model:"))
         self.cmb_cloud_model = QComboBox()
-        self.cmb_cloud_model.setEditable(False)   # pick, not type
-        v.addWidget(self.cmb_cloud_model)
+        make_searchable_combo(self.cmb_cloud_model)
+        self.btn_load_models = QPushButton("Load models")
+        self.btn_load_models.clicked.connect(self._load_models)
+        self.btn_test_provider = QPushButton("Test")
+        self.btn_test_provider.setToolTip(
+            "Send one tiny request to check the key and model before finishing")
+        self.btn_test_provider.clicked.connect(self._test_provider)
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.cmb_cloud_model, 1)
+        model_row.addWidget(self.btn_load_models)
+        model_row.addWidget(self.btn_test_provider)
+        v.addLayout(model_row)
+        self.lbl_model_status = QLabel("")
+        self.lbl_model_status.setWordWrap(True)
+        self.lbl_model_status.setStyleSheet("color: #94a3b8;")
+        v.addWidget(self.lbl_model_status)
         self.ed_api_key = QLineEdit()
         self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_api_key.setPlaceholderText("API key")
@@ -420,6 +447,102 @@ class FirstRunWizard(QDialog):
         combo.setCurrentIndex(idx if idx >= 0 else 0)
         return combo
 
+    def _load_models(self) -> None:
+        """Fetch the provider's live model list (off the UI thread)."""
+        pid = self.cmb_provider.currentData() or "ollama"
+        if pid == "ollama":
+            return
+        key = self.ed_api_key.text().strip()
+        if not key:
+            self._set_model_status("Enter an API key first.", ok=False)
+            return
+        if self._model_fetching or self._health_checking:
+            return
+        self._model_fetching = True
+        self.btn_load_models.setEnabled(False)
+        self._set_model_status("Loading models…")
+
+        def worker() -> None:
+            from ollama.providers import fetch_models
+
+            try:
+                models = fetch_models(pid, key)
+            except Exception as exc:  # noqa: BLE001 - surfaced in the wizard
+                self.models_fetched.emit({"provider": pid, "error": str(exc)})
+                return
+            self.models_fetched.emit({"provider": pid, "models": models})
+
+        threading.Thread(target=worker, name="wizard-model-fetch",
+                         daemon=True).start()
+
+    def _on_models_fetched(self, payload: dict) -> None:
+        self._model_fetching = False
+        self.btn_load_models.setEnabled(True)
+        provider = payload.get("provider") or ""
+        if (self.cmb_provider.currentData() or "ollama") != provider:
+            return  # user switched providers while loading
+        error = payload.get("error")
+        if error:
+            self._set_model_status(f"Could not load models: {error}", ok=False)
+            return
+        models = payload.get("models") or []
+        if not models:
+            self._set_model_status("The provider returned no chat models.", ok=False)
+            return
+        previous = self.cmb_cloud_model.currentText()
+        self.cmb_cloud_model.clear()
+        self.cmb_cloud_model.addItems(models)
+        make_searchable_combo(self.cmb_cloud_model)
+        index = self.cmb_cloud_model.findText(previous)
+        self.cmb_cloud_model.setCurrentIndex(max(0, index))
+        self._set_model_status(f"{len(models)} models available.", ok=True)
+
+    def _set_model_status(self, text: str, ok: bool | None = None) -> None:
+        color = "#22c55e" if ok is True else "#f87171" if ok is False else "#94a3b8"
+        self.lbl_model_status.setStyleSheet(f"color: {color};")
+        self.lbl_model_status.setText(text)
+
+    def _test_provider(self) -> None:
+        """Check the key + selected model here, before the app ever starts."""
+        pid = self.cmb_provider.currentData() or "ollama"
+        if pid == "ollama":
+            return
+        key = self.ed_api_key.text().strip()
+        if not key:
+            self._set_model_status("Enter an API key first.", ok=False)
+            return
+        if self._health_checking or self._model_fetching:
+            return
+        model = self.cmb_cloud_model.currentText().strip()
+        self._health_checking = True
+        self.btn_test_provider.setEnabled(False)
+        self.btn_load_models.setEnabled(False)
+        self._set_model_status("Testing connection…")
+
+        def worker() -> None:
+            from ollama.providers import check_provider
+
+            try:
+                ok, message = check_provider(pid, key, model)
+            except Exception as exc:  # noqa: BLE001 - surfaced in the wizard
+                ok, message = False, str(exc)
+            self.health_checked.emit({"provider": pid, "ok": ok,
+                                      "message": message})
+
+        threading.Thread(target=worker, name="wizard-health-check",
+                         daemon=True).start()
+
+    def _on_health_checked(self, payload: dict) -> None:
+        self._health_checking = False
+        provider = payload.get("provider") or ""
+        if (self.cmb_provider.currentData() or "ollama") != provider:
+            return  # user switched providers while testing
+        ok = bool(payload.get("ok"))
+        message = payload.get("message") or ""
+        self.btn_test_provider.setEnabled(True)
+        self.btn_load_models.setEnabled(True)
+        self._set_model_status(message, ok=ok)
+
     def _on_provider_changed(self) -> None:
         from ollama.providers import PROVIDERS
 
@@ -428,13 +551,22 @@ class FirstRunWizard(QDialog):
         models = meta.get("models") or []
         self.cmb_cloud_model.clear()
         self.cmb_cloud_model.addItems(models)
+        make_searchable_combo(self.cmb_cloud_model)
         needs_key = bool(meta.get("needs_api_key"))
         self.ed_api_key.setVisible(needs_key)
+        self.btn_load_models.setVisible(needs_key)
+        self.btn_test_provider.setVisible(needs_key)
+        self._model_fetching = False
+        self._health_checking = False
+        self.btn_load_models.setEnabled(needs_key)
+        self.btn_test_provider.setEnabled(needs_key)
+        self._set_model_status("")
         self.lbl_provider_hint.setText(
             "Sign in once with <code>ollama signin</code> in a terminal."
             if pid == "ollama" else
-            f"Create an API key at {meta.get('base_url', '')} and paste it "
-            "above." if needs_key else "")
+            f"Create an API key at {meta.get('key_url', '')} and paste it "
+            "above. After setup you can load the provider's full model list "
+            "from Settings → LLM." if needs_key else "")
 
     # ------------------------------------------------------------ properties
 

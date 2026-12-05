@@ -51,6 +51,17 @@ CREATE TABLE IF NOT EXISTS tool_executions (
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Active timers/reminders. Times are epoch seconds (wall clock) so a
+-- reminder keeps counting while the app is closed and fires on restart.
+CREATE TABLE IF NOT EXISTS timers (
+    id          INTEGER PRIMARY KEY,
+    label       TEXT NOT NULL DEFAULT '',
+    seconds     REAL NOT NULL,
+    created_at  REAL NOT NULL,
+    due_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_timers_due ON timers(due_at);
+
 CREATE TABLE IF NOT EXISTS application_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     level       TEXT NOT NULL,

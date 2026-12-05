@@ -157,6 +157,32 @@ class MemoryManager:
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [row for _, row in scored[:limit]]
 
+    # ------------------------------------------------------------------ timers
+
+    def save_timer(self, timer_id: int, label: str, seconds: float,
+                   created_at: float, due_at: float) -> None:
+        """Upsert one pending timer. Epoch seconds, so it survives a restart."""
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO timers (id, label, seconds, created_at, due_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     label = excluded.label, seconds = excluded.seconds,
+                     created_at = excluded.created_at, due_at = excluded.due_at""",
+                (int(timer_id), label or "", float(seconds),
+                 float(created_at), float(due_at)),
+            )
+
+    def delete_timer(self, timer_id: int) -> None:
+        self.db.execute("DELETE FROM timers WHERE id = ?", (int(timer_id),))
+
+    def clear_timers(self) -> int:
+        cur = self.db.execute("DELETE FROM timers")
+        return cur.rowcount
+
+    def load_timers(self) -> list[dict[str, Any]]:
+        return self.db.query("SELECT * FROM timers ORDER BY due_at")
+
     # ------------------------------------------------------ settings / events
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:

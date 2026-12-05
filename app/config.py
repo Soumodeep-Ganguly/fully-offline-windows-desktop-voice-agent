@@ -139,9 +139,13 @@ class Settings:
 
     @property
     def provider(self) -> str:
-        """Which LLM backend serves chat: "ollama", "openai", "groq" or
-        "openrouter" (see ollama/providers.py)."""
-        return self.get("llm.provider", "ollama") or "ollama"
+        """Which LLM backend serves chat: "ollama", "openai", "groq",
+        "openrouter" or "gemini" (see ollama/providers.py). Unknown saved
+        ids fall back to Ollama instead of failing at client construction."""
+        from ollama.providers import PROVIDERS
+
+        value = self.get("llm.provider", "ollama") or "ollama"
+        return value if value in PROVIDERS else "ollama"
 
     @property
     def connectivity_mode(self) -> str:
@@ -161,6 +165,105 @@ class Settings:
 
     def set_api_key(self, provider: str, value: str) -> None:
         self.set(f"llm.api_keys.{provider}", value.strip())
+
+    @property
+    def provider_label(self) -> str:
+        """Human-readable name of the active provider."""
+        from ollama.providers import PROVIDERS
+
+        return PROVIDERS.get(self.provider, {}).get("label", self.provider)
+
+    def active_model_label(self) -> str:
+        """The model this provider is configured to use.
+
+        For Ollama that depends on the connectivity mode; for hosted
+        providers it is the picked model (its first known model when the
+        dialog has not saved one yet).
+        """
+        from ollama.providers import known_models
+
+        if self.provider != "ollama":
+            return self.provider_model or next(iter(known_models(self.provider, self)), "")
+        if self.connectivity_mode != "offline" and self.use_cloud_models:
+            return self.cloud_model
+        return self.local_model
+
+    @property
+    def fallback_order(self) -> list[str]:
+        """Hosted providers to try when the active one fails, in order.
+
+        Only providers listed in ``PROVIDERS`` are valid; any hosted provider
+        missing from the saved order is appended so a newly configured key
+        still gets used.
+        """
+        from ollama.providers import PROVIDERS
+
+        raw = self.get("llm.fallback_order", []) or []
+        ordered = [pid for pid in raw if pid in PROVIDERS and pid != "ollama"]
+        for pid in PROVIDERS:
+            if pid != "ollama" and pid not in ordered:
+                ordered.append(pid)
+        return ordered
+
+    def record_provider_error(self, provider: str, message: str) -> None:
+        """Persist the last failure for a provider so Settings can show it.
+
+        Written to ``llm.provider_errors.<id>`` with a local timestamp; the
+        message is flattened and truncated, never a traceback or key.
+        """
+        from datetime import datetime
+
+        text = " ".join(str(message).split())[:300] or "Unknown error"
+        self.set(f"llm.provider_errors.{provider}", {
+            "message": text,
+            "at": datetime.now().isoformat(timespec="seconds"),
+        })
+        self.save()
+
+    def provider_errors(self) -> dict[str, dict[str, str]]:
+        """Last recorded failure per provider id, newest write wins."""
+        raw = self.get("llm.provider_errors", {}) or {}
+        out: dict[str, dict[str, str]] = {}
+        if not isinstance(raw, dict):
+            return out
+        for pid, entry in raw.items():
+            if isinstance(entry, dict) and entry.get("message"):
+                out[str(pid)] = {
+                    "message": str(entry["message"]),
+                    "at": str(entry.get("at", "")),
+                }
+        return out
+
+    def provider_models(self, provider: str) -> list[str]:
+        """Models last fetched from ``provider``'s /models endpoint."""
+        value = self.get(f"llm.provider_models.{provider}", []) or []
+        return [str(m) for m in value if str(m).strip()]
+
+    def set_provider_models(self, provider: str, models: list[str]) -> None:
+        self.set(f"llm.provider_models.{provider}", list(models))
+
+    def recent_models(self, provider: str, limit: int = 5) -> list[str]:
+        """Model ids used most recently with ``provider``, newest first."""
+        value = self.get(f"llm.recent_models.{provider}", []) or []
+        if not isinstance(value, list):
+            return []
+        out: list[str] = []
+        for model in value:
+            text = str(model).strip()
+            if text and text not in out:
+                out.append(text)
+        return out[:limit]
+
+    def remember_recent_model(self, provider: str, model: str,
+                              limit: int = 5) -> None:
+        """Record a just-saved model at the front of ``provider``'s list."""
+        text = (model or "").strip()
+        if not text:
+            return
+        recents = [text] + [m for m in self.recent_models(provider, limit)
+                            if m != text]
+        self.set(f"llm.recent_models.{provider}", recents[:limit])
+        self.save()
 
     @property
     def provider_needs_api_key(self) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from tools.permissions import PermissionLevel
 from tools.registry import ToolContext, Tool
 
 
@@ -90,5 +91,7 @@ def build_tools() -> list:
                 "required": ["note_id"],
             },
             handler=_delete_note,
+            # Deleting is unrecoverable, so ask first.
+            permission=PermissionLevel.CONFIRM,
         ),
     ]

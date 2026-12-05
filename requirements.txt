@@ -11,6 +11,10 @@ numpy>=1.24.0
 # Global hotkeys
 pynput>=1.7.6
 
+# Optional: low-power wake word (the default whisper engine needs no extra
+# package). Uncomment or `pip install openwakeword` to use it.
+# openwakeword>=0.6.0
+
 # Ollama HTTP client
 requests>=2.31.0
 

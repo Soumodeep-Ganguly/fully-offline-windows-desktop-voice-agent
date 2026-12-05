@@ -87,6 +87,34 @@ def test_paint_character_all_states_smoke(qapp):
             assert not img.isNull()
 
 
+def test_paint_character_all_emotions_smoke(qapp):
+    """Emotions must render without exceptions and visibly differ."""
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtCore import Qt
+    from ui.character_widget import (
+        CHARACTER_PRESETS, EMOTIONS, CharacterAnimator, paint_character,
+    )
+
+    preset = CHARACTER_PRESETS["luna"]
+    rendered = {}
+    for emotion in EMOTIONS:
+        animator = CharacterAnimator()
+        animator.set_emotion(emotion)
+        for _ in range(60):
+            animator.tick(0.033)
+        img = QImage(140, 200, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        try:
+            paint_character(painter, animator, preset, 140, 200)
+        finally:
+            painter.end()
+        assert not img.isNull()
+        rendered[emotion] = bytes(img.constBits())
+    assert rendered["happy"] != rendered["neutral"]
+    assert rendered["sad"] != rendered["neutral"]
+
+
 # ---------------------------------------------------------------- widget
 
 

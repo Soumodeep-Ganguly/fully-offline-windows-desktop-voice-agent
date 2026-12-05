@@ -36,6 +36,18 @@ def main() -> int:
         )
         return 2
 
+    # The Cubism framework must be initialized BEFORE the QApplication
+    # exists when the Live2D character engine is selected — initializing it
+    # later crashes on first model load. Optional dependency: never fatal.
+    try:
+        from app.config import Settings
+        from ui.live2d_widget import preinit
+
+        if Settings().get("character.engine", "procedural") == "live2d":
+            preinit()
+    except Exception:
+        pass
+
     from app.application import VoiceAgentApplication
 
     app = VoiceAgentApplication(sys.argv, background=args.background,

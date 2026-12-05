@@ -26,6 +26,15 @@ class SystemTray:
         self.act_enable_voice.setChecked(True)
         self.menu.addAction(self.act_enable_voice)
         self.menu.addAction(self.act_disable_voice)
+
+        # Hands-free wake word — off by default, toggled here.
+        self.act_wake_word = QAction("Wake Word (hands-free)")
+        self.act_wake_word.setCheckable(True)
+        self.menu.addAction(self.act_wake_word)
+
+        # Phone pairing: a QR code holding the bridge URL + token.
+        self.act_pair_phone = QAction("Pair Phone (QR Code)")
+        self.menu.addAction(self.act_pair_phone)
         self.menu.addSeparator()
 
         self.microphone_menu = QMenu("Microphone")
@@ -48,6 +57,10 @@ class SystemTray:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             if self.tray.activated_callback:
                 self.tray.activated_callback()
+
+    def set_tooltip(self, text: str) -> None:
+        """Show the active provider/model when hovering the tray icon."""
+        self.tray.setToolTip(text)
 
     def show(self) -> None:
         self.tray.show()
