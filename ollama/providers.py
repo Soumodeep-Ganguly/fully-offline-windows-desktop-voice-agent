@@ -275,6 +275,7 @@ class OpenAICompatClient:
         keep_alive: str | int | None = None,
         options: dict[str, Any] | None = None,
         timeout: float | None = None,
+        think: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         payload: dict[str, Any] = {
             "model": model,
@@ -505,6 +506,7 @@ class FallbackClient:
         keep_alive: str | int | None = None,
         options: dict[str, Any] | None = None,
         timeout: float | None = None,
+        think: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         last_error: OllamaError | None = None
         for provider, candidate_model, client in self._candidates(model):
@@ -513,6 +515,7 @@ class FallbackClient:
                 for chunk in client.chat_stream(
                     candidate_model, messages, tools=tools,
                     keep_alive=keep_alive, options=options, timeout=timeout,
+                    think=think,
                 ):
                     produced = True
                     yield chunk

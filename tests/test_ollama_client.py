@@ -66,3 +66,59 @@ def test_list_models_uses_get(monkeypatch):
 
     assert client.list_models() == [{"name": "qwen3.5:4b"}]
     assert calls["url"].endswith("/api/tags")
+
+
+class _ShowResp:
+    def __init__(self, capabilities):
+        self.status_code = 200
+        self._caps = capabilities
+
+    def json(self):
+        return {"capabilities": self._caps}
+
+
+def _client_with_capabilities(capabilities):
+    """Client whose /api/show reports ``capabilities``; captures chat payloads."""
+    client = OllamaClient(host="http://127.0.0.1:11434")
+    payloads: list[dict] = []
+    show_calls: list[int] = [0]
+
+    def fake_post(url, data=None, timeout=None, **kwargs):
+        if url.endswith("/api/show"):
+            show_calls[0] += 1
+            return _ShowResp(capabilities)
+        import json as _json
+        payloads.append(_json.loads(data))
+        return _FakeResp([b'{"done": true}'])
+
+    client.session.post = fake_post
+    return client, payloads, show_calls
+
+
+def test_chat_stream_sends_think_false_to_reasoning_models():
+    # Qwen3.5 without this flag spends minutes on hidden reasoning on a CPU.
+    client, payloads, _ = _client_with_capabilities(["completion", "thinking"])
+    list(client.chat_stream("qwen3.5:4b", [{"role": "user", "content": "hi"}],
+                            think=False))
+    assert payloads[0]["think"] is False
+
+
+def test_chat_stream_omits_think_for_plain_models():
+    # Older Ollama rejects "think" for models that cannot reason.
+    client, payloads, _ = _client_with_capabilities(["completion", "tools"])
+    list(client.chat_stream("llama3:8b", [{"role": "user", "content": "hi"}],
+                            think=False))
+    assert "think" not in payloads[0]
+
+
+def test_think_is_not_sent_when_unset():
+    client, payloads, _ = _client_with_capabilities(["completion", "thinking"])
+    list(client.chat_stream("qwen3.5:4b", [{"role": "user", "content": "hi"}]))
+    assert "think" not in payloads[0]
+
+
+def test_capabilities_are_cached_per_model():
+    client, _payloads, show_calls = _client_with_capabilities(["thinking"])
+    assert client.supports_thinking("qwen3.5:4b") is True
+    assert client.supports_thinking("qwen3.5:4b") is True
+    assert show_calls[0] == 1

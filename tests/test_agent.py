@@ -18,8 +18,17 @@ class FakeClient:
         self.unloaded = []
         self.warmed = []
         self.installed = {"qwen3.5:4b", "qwen3.5:9b"}
+        self.think_values = []
+        self.options_seen = []
+        self.prompts = []
+        self.tools_seen = []
 
-    def chat_stream(self, model, messages, tools=None, keep_alive=None, options=None):
+    def chat_stream(self, model, messages, tools=None, keep_alive=None,
+                    options=None, think=None):
+        self.think_values.append(think)
+        self.options_seen.append(options or {})
+        self.prompts.append(messages)
+        self.tools_seen.append(tools or [])
         chunks = self.script[self.chat_calls]
         self.chat_calls += 1
         return iter(chunks)
@@ -59,10 +68,11 @@ def make_agent(script):
 
 
 class FakeSettings:
-    def __init__(self, agent="Luna", user="", local_model="qwen3.5:4b"):
+    def __init__(self, agent="Luna", user="", local_model="qwen3.5:4b", **overrides):
         self._agent = agent
         self._user = user
         self._local_model = local_model
+        self._overrides = overrides
 
     @property
     def agent_name(self):
@@ -77,7 +87,7 @@ class FakeSettings:
         return self._local_model
 
     def get(self, key, default=None):
-        return default
+        return self._overrides.get(key, default)
 
 
 def test_system_prompt_uses_agent_and_user_names():
@@ -102,7 +112,8 @@ def test_cloud_401_falls_back_to_local_model():
             super().__init__(script)
             self.cloud_attempts = 0
 
-        def chat_stream(self, model, messages, tools=None, keep_alive=None, options=None):
+        def chat_stream(self, model, messages, tools=None, keep_alive=None,
+                        options=None, think=None):
             if model.endswith("cloud"):
                 self.cloud_attempts += 1
                 raise OllamaError('Ollama chat error (401): {"error":"Unauthorized"}', 401)
@@ -240,7 +251,8 @@ def test_turns_are_serialized_across_threads():
             self.peak = 0
             self.guard = threading.Lock()
 
-        def chat_stream(self, model, messages, tools=None, keep_alive=None, options=None):
+        def chat_stream(self, model, messages, tools=None, keep_alive=None,
+                        options=None, think=None):
             with self.guard:
                 self.active += 1
                 self.peak = max(self.peak, self.active)
@@ -274,3 +286,79 @@ def test_turns_are_serialized_across_threads():
     assert slow.peak == 1        # never two turns inside the agent at once
     assert slow.active == 0
     assert agent.busy is False
+
+
+def test_voice_turns_disable_reasoning_by_default():
+    # A CPU running Qwen3.5 spent ~100 s of hidden chain-of-thought before the
+    # first spoken word, so voice turns must ask for thinking off.
+    agent = make_agent([[{"message": {"content": "Hi."}}]])
+    agent.settings = FakeSettings()
+    agent.run("hi")
+    assert agent.client.think_values == [False]
+
+
+def test_thinking_setting_can_be_enabled():
+    agent = make_agent([[{"message": {"content": "Hi."}}]])
+    agent.settings = FakeSettings(**{"llm.thinking": True})
+    agent.run("hi")
+    assert agent.client.think_values == [True]
+
+
+def test_reply_generation_is_capped():
+    agent = make_agent([[{"message": {"content": "Hi."}}]])
+    agent.settings = FakeSettings(**{"llm.max_reply_tokens": 96})
+    agent.run("hi")
+    options = agent.client.options_seen[0]
+    assert options["num_predict"] == 96
+    assert options["num_ctx"] == 4096
+
+
+def test_reply_cap_can_be_disabled():
+    agent = make_agent([[{"message": {"content": "Hi."}}]])
+    agent.settings = FakeSettings(**{"llm.max_reply_tokens": 0})
+    agent.run("hi")
+    assert "num_predict" not in agent.client.options_seen[0]
+
+
+def test_system_prompt_asks_for_short_spoken_answers():
+    agent = make_agent([[]])
+    agent.settings = FakeSettings()
+    prompt = agent.build_system_prompt()
+    assert "one or two short spoken sentences" in prompt
+    assert "Never read out long lists" in prompt
+
+
+def test_warm_up_loads_the_model_without_running_a_turn():
+    agent = make_agent([[{"message": {"content": "hi"}}]])
+    agent.settings = FakeSettings()
+
+    assert agent.warm_up() is True
+
+    # Loading the weights early is the only pre-pay that helps: Ollama's
+    # prompt cache is keyed on the exact prompt, so it cannot be primed for a
+    # message that has not arrived yet.
+    assert agent.client.warmed == ["qwen3.5:4b"]
+    assert agent.client.chat_calls == 0
+    assert agent.busy is False
+
+
+def test_warm_up_failure_is_not_fatal():
+    class BrokenClient(FakeClient):
+        def generate_with_keep_alive(self, name, keep_alive):
+            raise OllamaError("ollama is down")
+
+    agent = make_agent([[{"message": {"content": "Hi."}}]])
+    agent.client = BrokenClient([[]])
+    agent.resources.client = agent.client  # prepare() goes through resources
+    agent.settings = FakeSettings()
+    assert agent.warm_up() is False
+
+
+def test_conversational_turn_sends_no_tool_schemas():
+    agent = make_agent([[{"message": {"content": "Hi!"}}]])
+    agent.settings = FakeSettings()
+    agent.run("Hello, how are you?")
+    assert agent.client.options_seen  # a turn did happen
+    # The single registered tool is an app launcher; a greeting matches it.
+    # "open_application" triggers on open/launch/app, none of which appear.
+    assert agent.client.tools_seen[0] == []

@@ -629,6 +629,21 @@ class VoiceAgentApplication(QApplication):
 
     def _finish_startup(self) -> None:
         log.info("LocalVoiceAgent started (voice %s)", "on" if self._voice_enabled else "off")
+        self._warm_llm()
+
+    def _warm_llm(self) -> None:
+        """Load the model and prime the prompt cache in the background.
+
+        Without this the first utterance pays the whole cold prompt
+        evaluation (system prompt + every tool schema) before it can answer.
+        """
+        if not self.settings.get("llm.warm_on_start", True):
+            return
+        agent = getattr(self, "agent", None)
+        if agent is None:
+            return
+        threading.Thread(target=agent.warm_up, name="llm-warmup",
+                         daemon=True).start()
 
     def _app_icon(self) -> QIcon:
         # A simple generated icon (no external asset required).

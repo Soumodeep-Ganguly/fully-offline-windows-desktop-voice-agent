@@ -27,6 +27,11 @@ class OllamaClient:
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"Content-Type": "application/json"})
+        # Cached ``/api/show`` capability lists. A reasoning model on CPU can
+        # spend minutes on chain-of-thought before the first spoken word, so
+        # voice turns ask for ``think: false`` — but only models that
+        # advertise the capability accept the flag.
+        self._capabilities: dict[str, set[str]] = {}
 
     # ------------------------------------------------------------- utilities
 
@@ -107,6 +112,22 @@ class OllamaClient:
         except OllamaError:
             return {}
 
+    def capabilities(self, name: str) -> set[str]:
+        """Capability tags reported by ``/api/show`` (e.g. ``{"tools",
+        "thinking"}``). Empty when the model or an older Ollama can't say.
+
+        Cached for the session: this runs at most once per model and only
+        when a caller asks, so it never delays a turn.
+        """
+        if name in self._capabilities:
+            return self._capabilities[name]
+        caps = set(self.model_info(name).get("capabilities") or [])
+        self._capabilities[name] = caps
+        return caps
+
+    def supports_thinking(self, name: str) -> bool:
+        return "thinking" in self.capabilities(name)
+
     # ----------------------------------------------------------------- chat
 
     def chat_stream(
@@ -117,8 +138,16 @@ class OllamaClient:
         keep_alive: str | int | None = None,
         options: dict[str, Any] | None = None,
         timeout: float | None = None,
+        think: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
-        """Stream /api/chat responses (newline-delimited JSON, one per line)."""
+        """Stream /api/chat responses (newline-delimited JSON, one per line).
+
+        ``think`` turns a reasoning model's chain-of-thought on or off. Off is
+        the voice default: on this class of CPU a greeting otherwise burns
+        minutes of hidden reasoning before the first word is spoken. The flag
+        is only sent to models that advertise the capability, because older
+        Ollama builds reject it for plain models.
+        """
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -130,6 +159,8 @@ class OllamaClient:
             payload["keep_alive"] = keep_alive
         if options:
             payload["options"] = options
+        if think is not None and self.supports_thinking(model):
+            payload["think"] = think
         try:
             resp = self.session.post(
                 self._url("/api/chat"),

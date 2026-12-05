@@ -62,6 +62,9 @@ class AgentRuntime:
         agent_name = self.settings.agent_name if self.settings else "Luna"
         user_name = self.settings.user_name if self.settings else ""
         rules = [
+            "- Answer briefly: one or two short spoken sentences unless the user "
+            "explicitly asks for detail. Never read out long lists or headings.",
+            "- Do not explain your reasoning; the reply is spoken aloud.",
             "- Never invent tool results. If a tool failed, say it failed.",
             "- Never claim an action succeeded unless the tool returned success.",
             "- Never expose internal reasoning, JSON, or tool metadata to the user.",
@@ -117,6 +120,9 @@ class AgentRuntime:
         on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         tool_names = self.registry.tool_names()
+        # Only the tools this request could use are sent: every extra schema
+        # costs prompt-evaluation time on every turn (see schemas_for).
+        tool_schemas = self.registry.schemas_for(transcript)
         model = self._resolve_model(transcript, tool_names)
         model = self.resources.choose_model(model)
         self._status(f"routing to {model}")
@@ -130,12 +136,12 @@ class AgentRuntime:
             messages.append({"role": "system", "content": memory_context})
         messages.append({"role": "user", "content": transcript})
 
-        options = None
-        if self.settings is not None:
-            options = {
-                "temperature": float(self.settings.get("llm.temperature", 0.2)),
-                "num_ctx": int(self.settings.get("llm.context_size", 4096)),
-            }
+        # Reasoning models (Qwen3.5, Gemma 4, ...) idle for minutes in hidden
+        # chain-of-thought on a CPU before the first spoken word. Voice turns
+        # default to thinking off; the cap keeps a rambling reply from turning
+        # into a multi-minute monologue.
+        think = self._thinking_enabled()
+        options = self._request_options()
 
         final_text = ""
         self._pending = ""
@@ -146,8 +152,9 @@ class AgentRuntime:
             tool_calls: list[dict[str, Any]] = []
             try:
                 for chunk in self.client.chat_stream(
-                    model, messages, tools=self.registry.schemas(),
+                    model, messages, tools=tool_schemas,
                     keep_alive=self.resources.keep_alive, options=options,
+                    think=think,
                 ):
                     msg = chunk.get("message", {})
                     delta = msg.get("content") or ""
@@ -245,6 +252,49 @@ class AgentRuntime:
         return final_text
 
     # ---------------------------------------------------------------- helpers
+
+    def _thinking_enabled(self) -> bool | None:
+        """Whether the model may reason before answering (voice default: no).
+
+        ``None`` leaves the model's own default alone (used when no settings
+        object is wired in, e.g. unit tests).
+        """
+        if self.settings is None:
+            return None
+        return bool(self.settings.get("llm.thinking", False))
+
+    def _request_options(self) -> dict[str, Any] | None:
+        if self.settings is None:
+            return None
+        options = {
+            "temperature": float(self.settings.get("llm.temperature", 0.2)),
+            "num_ctx": int(self.settings.get("llm.context_size", 4096)),
+        }
+        max_tokens = int(self.settings.get("llm.max_reply_tokens", 320))
+        if max_tokens > 0:
+            options["num_predict"] = max_tokens
+        return options
+
+    def warm_up(self) -> bool:
+        """Load the model into memory before the first spoken turn.
+
+        Loading the weights is what costs a cold first turn (tens of seconds
+        on a CPU). Ollama's prompt cache is keyed on the exact prompt, so it
+        cannot usefully be primed for a message you have not received yet —
+        only the model load is worth pre-paying. Failures are logged at debug
+        level only: warm-up must never block or break startup.
+        """
+        if self.settings is None:
+            return False
+        try:
+            model = self.resources.choose_model(self._resolve_model("", []))
+            with self._run_lock:
+                self.resources.prepare(model)
+            log.info("[WARMUP] %s loaded", model)
+            return True
+        except Exception as exc:  # noqa: BLE001 - warm-up is best effort
+            log.debug("warm-up skipped: %s", exc)
+            return False
 
     def _is_cloud_model(self, model: str) -> bool:
         """Cloud models carry a ``:cloud`` (or ``-cloud``) tag."""

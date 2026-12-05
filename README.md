@@ -279,6 +279,25 @@ cloud models enabled) → the chosen cloud model is used; **offline** → the
 chosen local model. `LLMResourceManager` keeps a single model resident at a
 time.
 
+### Voice latency (CPU)
+
+A spoken turn is usually limited by the model, not by speech recognition or
+speech synthesis. On a 4-core ultrabook CPU (`i7-8650U`, ~4.6 tok/s) the
+defaults are tuned so a greeting answers in ~2 s of listening, ~7 s of
+thinking and starts speaking ~8 s after you stop talking:
+
+| `llm.` setting | Default | Why |
+| --- | --- | --- |
+| `thinking` | `false` | Reasoning models (Qwen3.5, Gemma 4) otherwise emit hundreds of hidden chain-of-thought tokens *before* the first word — minutes on CPU. Set `true` for deeper answers at the cost of that wait. |
+| `tool_selection` | `auto` | Only the tool schemas the utterance could use are sent. All 28 together are ~2,300 prompt tokens, and Ollama re-reads the whole prompt whenever the user message changes (~19 s per turn). `all` sends every tool every time. |
+| `max_reply_tokens` | `320` | Caps a rambling reply (and its spoken length); `0` removes the cap. |
+| `keep_alive` | `30m` | How long the model stays loaded; a reload costs tens of seconds on first use. |
+| `warm_on_start` | `true` | Loads the model in the background at startup so the first turn is not cold. |
+
+The system prompt also asks for one or two short spoken sentences, because
+every spoken word costs generation time and playback time. If you prefer
+longer answers, raise `max_reply_tokens` and relax that rule first.
+
 ---
 
 ## Mobile client (LAN)

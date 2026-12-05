@@ -174,7 +174,7 @@ class _ScriptedClient:
         self.calls = 0
 
     def chat_stream(self, model, messages, tools=None, keep_alive=None,
-                    options=None, timeout=None):
+                    options=None, timeout=None, think=None):
         self.calls += 1
         if self.error and not self.yield_first:
             raise self.error

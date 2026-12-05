@@ -252,3 +252,51 @@ def test_ollama_schema_shape():
     schema = registry.schemas()[0]
     assert schema["type"] == "function"
     assert schema["function"]["name"] == "get_current_time"
+
+
+def _timers_registry(settings=None):
+    from tools.timers import build_tools as timer_tools
+
+    context = ToolContext()
+    context.settings = settings
+    registry = ToolRegistry(context)
+    registry.register_many(timer_tools())
+    registry.register_many(desktop.build_tools())
+    return registry
+
+
+class _ToolSettings:
+    def __init__(self, mode="auto"):
+        self._mode = mode
+
+    def get(self, key, default=None):
+        if key == "llm.tool_selection":
+            return self._mode
+        return default
+
+
+def test_schemas_for_sends_nothing_for_small_talk():
+    # Tool schemas are the bulk of the prompt and Ollama re-evaluates the
+    # whole prompt whenever the user message changes (~19 s on this CPU).
+    registry = _timers_registry(_ToolSettings())
+    assert registry.schemas_for("Hello, how are you?") == []
+    assert registry.schemas_for("what can you do for me") == []
+
+
+def test_schemas_for_selects_only_matching_tools():
+    registry = _timers_registry(_ToolSettings())
+    names = {s["function"]["name"] for s in registry.schemas_for("set a timer for 5 minutes")}
+    assert "set_timer" in names
+    assert "type_text" not in names
+    assert "get_battery_status" not in names
+
+
+def test_schemas_for_all_mode_keeps_every_tool():
+    registry = _timers_registry(_ToolSettings("all"))
+    assert len(registry.schemas_for("hello")) == len(registry.schemas())
+
+
+def test_schemas_for_is_case_insensitive():
+    registry = _timers_registry(_ToolSettings())
+    names = {s["function"]["name"] for s in registry.schemas_for("Lock my WORKSTATION")}
+    assert "lock_workstation" in names

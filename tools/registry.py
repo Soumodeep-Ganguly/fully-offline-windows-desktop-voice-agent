@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -23,6 +24,53 @@ from tools.permissions import (
 )
 
 ToolHandler = Callable[..., dict[str, Any]]
+
+# Words that make a tool worth offering for an utterance. Every schema sent
+# costs prompt-evaluation time on CPU (all 28 together were ~2300 tokens, i.e.
+# ~19 s of re-reading per turn because the user message always changes), so
+# only the tools a request could plausibly need are sent. A tool missing from
+# this map falls back to the words of its own name.
+_TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "search_files": ("file", "files", "folder", "folders", "find", "locate",
+                     "document", "documents", "pdf"),
+    "set_timer": ("timer", "timers", "remind", "reminder", "reminders",
+                  "alarm", "countdown", "minute", "minutes", "second",
+                  "seconds", "hour", "hours"),
+    "list_timers": ("timer", "timers", "reminder", "reminders", "running"),
+    "cancel_timer": ("cancel", "timer", "timers", "reminder", "reminders"),
+    "media_control": ("play", "pause", "resume", "next", "skip", "previous",
+                      "volume", "mute", "unmute", "louder", "quieter",
+                      "music", "song", "track", "media", "audio"),
+    "open_application": ("open", "launch", "start", "run", "application",
+                         "app", "program"),
+    "launch_application": ("open", "launch", "start", "run", "application",
+                           "app", "program"),
+    "close_application": ("close", "quit", "exit", "kill", "application",
+                          "app", "program"),
+    "focus_window": ("focus", "switch", "window", "windows", "activate"),
+    "open_folder": ("folder", "explorer", "directory", "downloads",
+                    "documents"),
+    "open_url": ("url", "website", "site", "link", "browse", "browser"),
+    "create_note": ("note", "notes", "jot", "memo"),
+    "update_note": ("note", "notes", "update", "edit"),
+    "delete_note": ("note", "notes", "delete", "remove", "erase"),
+    "search_notes": ("note", "notes", "search"),
+    "save_memory": ("remember", "memorize", "memory"),
+    "search_memory": ("memory", "memories", "recall", "remember"),
+    "write_clipboard": ("clipboard", "copy", "paste"),
+    "read_clipboard": ("clipboard", "copy", "paste"),
+    "type_text": ("type", "typewrite", "write", "insert"),
+    "press_key": ("press", "key", "keys", "hit", "hotkey", "shortcut"),
+    "lock_workstation": ("lock", "workstation"),
+    "get_battery_status": ("battery", "charge", "charging", "plugged"),
+    "get_system_info": ("system", "cpu", "ram", "specs", "hardware"),
+    "get_current_time": ("time", "clock", "hour", "now"),
+    "get_current_date": ("date", "day", "today", "calendar"),
+    "list_open_windows": ("windows", "running", "list"),
+    "get_active_window": ("window", "active", "focused", "current"),
+}
+
+_WORD = re.compile(r"[a-z0-9']+")
 
 
 @dataclass
@@ -100,6 +148,29 @@ class ToolRegistry:
 
     def schemas(self) -> list[dict[str, Any]]:
         return [t.to_ollama_schema() for t in self.list_tools()]
+
+    def schemas_for(self, transcript: str) -> list[dict[str, Any]]:
+        """Schemas only for the tools this utterance could need.
+
+        On a CPU the tool schemas dominate prompt evaluation, and Ollama
+        re-evaluates the whole prompt whenever the user message changes — so
+        sending all of them costs ~19 s on *every* turn. Conversational input
+        ("hi, how are you?") matches nothing and therefore sends no tools at
+        all. ``llm.tool_selection`` set to ``all`` restores the old behavior
+        of sending every schema.
+        """
+        settings = getattr(self.context, "settings", None)
+        if settings is not None and settings.get("llm.tool_selection", "auto") != "auto":
+            return self.schemas()
+        words = set(_WORD.findall((transcript or "").lower()))
+        if not words:
+            return []
+        chosen = []
+        for tool in self.list_tools():
+            triggers = _TOOL_TRIGGERS.get(tool.name) or tuple(tool.name.split("_"))
+            if words.intersection(triggers):
+                chosen.append(tool.to_ollama_schema())
+        return chosen
 
     def tool_names(self) -> list[str]:
         return [t.name for t in self.list_tools()]

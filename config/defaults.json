@@ -89,8 +89,12 @@
     },
     "context_size": 4096,
     "temperature": 0.2,
-    "keep_alive": "10m",
+    "keep_alive": "30m",
     "timeout": 120,
+    "thinking": false,
+    "max_reply_tokens": 320,
+    "tool_selection": "auto",
+    "warm_on_start": true,
     "tools_enabled": true,
     "provider_models": {},
     "recent_models": {}
