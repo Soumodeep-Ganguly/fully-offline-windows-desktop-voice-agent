@@ -32,7 +32,11 @@ ToolHandler = Callable[..., dict[str, Any]]
 # this map falls back to the words of its own name.
 _TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
     "search_files": ("file", "files", "folder", "folders", "find", "locate",
-                     "document", "documents", "pdf"),
+                     "document", "documents", "pdf", "movie", "movies",
+                     "video", "videos", "song", "songs", "download",
+                     "downloaded"),
+    "open_path": ("open", "play", "file", "files", "path", "folder",
+                  "movie", "video", "song", "media", "download", "downloaded"),
     "set_timer": ("timer", "timers", "remind", "reminder", "reminders",
                   "alarm", "countdown", "minute", "minutes", "second",
                   "seconds", "hour", "hours"),
@@ -48,9 +52,16 @@ _TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
     "close_application": ("close", "quit", "exit", "kill", "application",
                           "app", "program"),
     "focus_window": ("focus", "switch", "window", "windows", "activate"),
+    "window_action": ("minimize", "minimise", "maximize", "maximise",
+                      "restore", "focus", "switch", "window", "windows",
+                      "active", "foreground"),
     "open_folder": ("folder", "explorer", "directory", "downloads",
                     "documents"),
     "open_url": ("url", "website", "site", "link", "browse", "browser"),
+    "open_website": ("website", "websites", "site", "sites", "web", "browser",
+                     "browsers", "browse", "url", "link", "internet", "online",
+                     "search", "google", "youtube", "gmail", "github",
+                     "whatsapp", "netflix", "spotify", "chatgpt", "open"),
     "create_note": ("note", "notes", "jot", "memo"),
     "update_note": ("note", "notes", "update", "edit"),
     "delete_note": ("note", "notes", "delete", "remove", "erase"),
@@ -60,6 +71,8 @@ _TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
     "write_clipboard": ("clipboard", "copy", "paste"),
     "read_clipboard": ("clipboard", "copy", "paste"),
     "type_text": ("type", "typewrite", "write", "insert"),
+    "type_into_window": ("type", "typewrite", "insert", "search", "enter",
+                         "window", "app", "application"),
     "press_key": ("press", "key", "keys", "hit", "hotkey", "shortcut"),
     "lock_workstation": ("lock", "workstation"),
     "get_battery_status": ("battery", "charge", "charging", "plugged"),
@@ -105,6 +118,9 @@ class ToolContext:
         self.memory: Any = None
         self.settings: Any = None
         self.timers: Any = None
+        # Browser used most recently this session, so a follow-up ("search
+        # that on YouTube") reuses Chrome instead of the default browser.
+        self.last_browser: str = ""
         self.confirm: Callable[[str], bool] = lambda prompt: False
         self.log: Callable[[str], None] = lambda _msg: None
 

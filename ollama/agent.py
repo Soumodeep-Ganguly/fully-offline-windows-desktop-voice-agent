@@ -25,6 +25,14 @@ log = get_logger("agent")
 _MAX_TOOL_ITERATIONS = 5
 _SENTENCE_END = re.compile(r".*?[.!?…](?=\s|$)")
 
+# Conversational memory is deliberately tiny: voice turns must stay fast on a
+# CPU, so only the last few turns are kept and each is flattened to a couple
+# of short lines (user, reply, one line per tool call). The whole block is
+# trimmed to a hard character budget by ``_context_message``.
+_HISTORY_MAX_TURNS = 4
+_HISTORY_MAX_CHARS = 600
+_HISTORY_TEXT_LIMIT = 160
+
 
 class AgentRuntime:
     def __init__(
@@ -55,6 +63,8 @@ class AgentRuntime:
         # utterances skip straight to the local fallback instead of failing
         # on the cloud model every time.
         self._cloud_unavailable = False
+        # Compacted recent turns (oldest first), capped by _remember_turn().
+        self._history: list[str] = []
 
     # ---------------------------------------------------------------- prompt
 
@@ -72,6 +82,10 @@ class AgentRuntime:
             "- Be concise and conversational, like a real assistant: 'Done.', "
             "'It's open.', 'I couldn't find that.'",
             "- Use tools when necessary; do not use them unnecessarily.",
+            "- If the user asks you to open, search, play, type, launch or control "
+            "something, you MUST call the matching tool in this turn. Never reply "
+            "with just 'Done' or describe the action in text instead of calling "
+            "a tool.",
             "- Remember important user information only through the memory tools.",
         ]
         if user_name:
@@ -91,6 +105,70 @@ class AgentRuntime:
             return ""
         lines = [f"- {r['content'][:300]}" for r in rows]
         return "Relevant saved memories:\n" + "\n".join(lines)
+
+    # -------------------------------------------------------------- context
+
+    def _history_limits(self) -> tuple[int, int]:
+        """(max turns, max characters) allowed for compacted history."""
+        if self.settings is None:
+            return _HISTORY_MAX_TURNS, _HISTORY_MAX_CHARS
+        turns = int(self.settings.get("llm.history_turns", _HISTORY_MAX_TURNS) or 0)
+        chars = int(self.settings.get("llm.history_max_chars", _HISTORY_MAX_CHARS) or 0)
+        return max(0, turns), max(0, chars)
+
+    @staticmethod
+    def _short(text: object, limit: int = _HISTORY_TEXT_LIMIT) -> str:
+        flat = " ".join(str(text or "").split())
+        if len(flat) <= limit:
+            return flat
+        return flat[: max(0, limit - 1)].rstrip() + "…"
+
+    def _context_message(self) -> str:
+        """Compacted recent turns as one system message (or '')."""
+        max_turns, budget = self._history_limits()
+        if max_turns <= 0 or budget <= 0 or not self._history:
+            return ""
+        chosen: list[str] = []
+        used = 0
+        for block in reversed(self._history[-max_turns:]):
+            if chosen and used + len(block) + 1 > budget:
+                break
+            if not chosen and len(block) > budget:
+                block = block[:budget]
+            chosen.append(block)
+            used += len(block) + 1
+        if not chosen:
+            return ""
+        return (
+            "Earlier conversation:\n" + "\n".join(reversed(chosen))
+        )
+
+    def _remember_turn(self, transcript: str, reply: str) -> None:
+        """Store a compacted one-block summary of the finished turn.
+
+        Only plain user/assistant lines are kept. Tool names or action lines
+        ("open_website(...) -> ok") are deliberately omitted: seen in the
+        prompt, weaker models conclude the action already happened and answer
+        with text or try to type into a window instead of calling the tool.
+        """
+        max_turns, budget = self._history_limits()
+        if max_turns <= 0 or budget <= 0:
+            return
+        block = "\n".join([
+            f"User: {self._short(transcript)}",
+            f"Assistant: {self._short(reply)}",
+        ])[:budget]
+        self._history.append(block)
+        if len(self._history) > max_turns:
+            self._history = self._history[-max_turns:]
+        while len(self._history) > 1 and (
+            sum(len(b) + 1 for b in self._history) > budget
+        ):
+            self._history.pop(0)
+
+    def clear_history(self) -> None:
+        """Forget the compacted conversation (e.g. on a fresh session)."""
+        self._history.clear()
 
     # ------------------------------------------------------------------ run
 
@@ -134,6 +212,9 @@ class AgentRuntime:
         memory_context = self._memory_context(transcript)
         if memory_context:
             messages.append({"role": "system", "content": memory_context})
+        history_context = self._context_message()
+        if history_context:
+            messages.append({"role": "system", "content": history_context})
         messages.append({"role": "user", "content": transcript})
 
         # Reasoning models (Qwen3.5, Gemma 4, ...) idle for minutes in hidden
@@ -239,6 +320,7 @@ class AgentRuntime:
             final_text = self._brief_from_last_result(
                 had_thinking=bool(collected_thinking.strip())
             )
+        self._remember_turn(transcript, final_text)
         log.info("[MODEL RESPONSE] %s", final_text)
         if on_sentence:
             # Flush only the buffered tail — complete sentences were already

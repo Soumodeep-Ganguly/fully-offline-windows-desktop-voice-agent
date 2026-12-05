@@ -4,7 +4,7 @@ Every capability the assistant can act on is a registered tool. The LLM never
 runs code directly: it emits a tool name plus JSON arguments, and
 `ToolRegistry.execute` (`tools/registry.py`) validates, confirms and runs it.
 
-29 tools are defined; **28 are registered at startup** and `run_shell_command`
+33 tools are defined; **32 are registered at startup** and `run_shell_command`
 is registered only when `tools.shell_enabled` is on (default: off).
 
 `*` marks a required argument. Argument types are the ones declared in the
@@ -31,9 +31,12 @@ every tool, and `BLOCKED_TOOLS` in `tools/permissions.py` is a hard deny-list
 | `close_application` | **confirm** | `name*` (string) — sends a close request to its windows |
 | `get_active_window` | safe | none |
 | `focus_window` | safe | `name*` (string) — app name or title fragment |
+| `window_action` | safe | `action*` (string) — `minimize`, `maximize`, `restore`, `focus`; `name` (string) — app/title fragment, empty = active window |
 | `list_open_windows` | safe | none |
 
-Closing a window can discard unsaved work, hence the confirmation.
+`window_action` never closes a window: use `close_application` (which is
+`confirm`) so closing keeps its confirmation and cannot discard unsaved work
+silently.
 
 ## System, keyboard and memory — `tools/system.py`
 
@@ -42,7 +45,8 @@ Closing a window can discard unsaved work, hence the confirmation.
 | `get_current_time` | safe | none |
 | `get_current_date` | safe | none |
 | `get_system_info` | safe | none — OS, CPU, RAM, GPU |
-| `type_text` | safe | `text*` (string) — typed into the focused window, max 2000 chars |
+| `type_text` | safe | `text*` (string) — typed into the focused window as Unicode, max 2000 chars |
+| `type_into_window` | safe | `text*` (string), `window` (string — app/title fragment, empty = focused), `press_enter` (boolean — submit a search) |
 | `press_key` | safe | `key*` (string) — e.g. `enter`, `tab`, `esc`, `up`, or a single character |
 | `save_memory` | safe | `content*` (string) — persists a fact the user asks to remember |
 | `search_memory` | safe | `query*` (string) — returns up to 10 matches |
@@ -52,13 +56,17 @@ Closing a window can discard unsaved work, hence the confirmation.
 | Tool | Permission | Arguments |
 | --- | --- | --- |
 | `open_folder` | safe | `path` (string) — defaults to the user's home folder |
-| `search_files` | safe | `query*` (string), `folder` (string, default home), `extension` (string, e.g. `pdf`), `limit` (integer, default 25, max 100) |
+| `search_files` | safe | `query*` (string), `folder` (string, default: every local drive except the Windows drive), `extension` (string, e.g. `pdf`), `limit` (integer, default 25, max 100) |
+| `open_path` | safe | `path*` (string) — opens a file/folder with its default app (refuses programs) |
 | `get_battery_status` | safe | none — percentage, AC/battery, time left |
 | `lock_workstation` | **confirm** | none — same as `Win+L` |
 
-`search_files` is bounded: 5 directory levels, 20 000 entries examined, and it
-skips noise directories (`node_modules`, `AppData`, `Windows`, `.git`,
-`.venv`, …) so a broad query cannot stall the agent.
+`search_files` is bounded: 8 directory levels, 400 000 entries examined and a
+20 s time budget, and it skips noise directories (`node_modules`, `AppData`,
+`Windows`, `.git`, `.venv`, …) so a broad query cannot stall the agent. With no
+`folder` it searches the fixed data drives (leaving the OS drive alone), and it
+tolerates near-miss spellings such as `porter` → `potter`. `open_path` refuses
+executables and scripts; those go through `open_application`.
 
 ## Notes — `tools/notes.py`
 
@@ -98,7 +106,14 @@ player has focus and needs no per-app integration.
 
 | Tool | Permission | Arguments |
 | --- | --- | --- |
+| `open_website` | safe | `site*` (string — site name, domain or URL), `browser` (string — `chrome`, `brave`, `firefox`, `edge`…; empty = reuse the browser used this session, else default), `query` (string — optional on-site search) |
 | `open_url` | safe | `url*` (string) — `http(s)` URL or bare domain; anything else is rejected |
+
+`open_website` knows common sites by name (`youtube`, `gmail`, `whatsapp`,
+`github`, `netflix`, `spotify`, `chatgpt`, …) and turns "open youtube for me"
+or "search youtube for lo-fi" into the right URL. When a named browser is not
+installed it lists the ones that are, so the assistant can ask which to use
+instead of failing silently.
 
 ## Shell — `tools/shell.py` (opt-in)
 

@@ -362,3 +362,64 @@ def test_conversational_turn_sends_no_tool_schemas():
     # The single registered tool is an app launcher; a greeting matches it.
     # "open_application" triggers on open/launch/app, none of which appear.
     assert agent.client.tools_seen[0] == []
+
+# ------------------------------------------------- conversation continuity
+
+
+def test_previous_turn_is_included_as_compact_context():
+    script = [
+        # turn 1: call the tool, then confirm
+        [{"message": {"content": "", "tool_calls": [{
+            "function": {"name": "open_application", "arguments": {"name": "chrome"}},
+        }]}}],
+        [{"message": {"content": "Opening Chrome."}}],
+        # turn 2
+        [{"message": {"content": "Searching YouTube."}}],
+    ]
+    agent = make_agent(script)
+    agent.settings = FakeSettings()
+    agent.run("open chrome")
+    agent.run("search marjava song on youtube")
+
+    system_text = "\n".join(
+        m["content"] for m in agent.client.prompts[-1] if m["role"] == "system"
+    )
+    assert "Earlier conversation" in system_text
+    assert "open chrome" in system_text.lower()
+    assert "Opening Chrome." in system_text
+    # Tool/action lines are deliberately absent: they push weaker models to
+    # assume the action already happened instead of calling the tool again.
+    assert "open_application(" not in system_text
+
+
+def test_history_is_bounded_to_the_character_budget():
+    script = [[{"message": {"content": f"reply {i} " + "x" * 300}}]
+              for i in range(5)]
+    agent = make_agent(script)
+    agent.settings = FakeSettings(**{
+        "llm.history_turns": 10,
+        "llm.history_max_chars": 200,
+    })
+    for i in range(5):
+        agent.run(f"question {i} " + "y" * 300)
+
+    system_text = "\n".join(
+        m["content"] for m in agent.client.prompts[-1] if m["role"] == "system"
+    )
+    history = system_text.split("Earlier conversation", 1)[1]
+    assert len(history) < 400          # compacted, not the full conversation
+    assert "question 3" in history     # most recent completed turn is kept
+    assert "question 0" not in history # oldest turns are dropped
+
+
+def test_history_can_be_disabled():
+    script = [[{"message": {"content": "first"}}],
+              [{"message": {"content": "second"}}]]
+    agent = make_agent(script)
+    agent.settings = FakeSettings(**{"llm.history_turns": 0})
+    agent.run("one")
+    agent.run("two")
+    system_text = "\n".join(
+        m["content"] for m in agent.client.prompts[-1] if m["role"] == "system"
+    )
+    assert "Earlier conversation" not in system_text

@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
+import time
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from tools.permissions import PermissionLevel
@@ -17,8 +20,25 @@ from tools.registry import ToolContext, Tool
 
 DEFAULT_LIMIT = 25
 MAX_LIMIT = 100
-MAX_DEPTH = 5
-MAX_ENTRIES = 20_000
+MAX_DEPTH = 8
+MAX_ENTRIES = 400_000
+# A whole second drive is potentially huge; stop and say what was covered.
+MAX_SECONDS = 20.0
+
+# Names the user is unlikely to mean and that would match far too much.
+_MEDIA_EXTS = {
+    "mkv", "mp4", "avi", "mov", "wmv", "webm", "mpg", "mpeg", "m4v",
+    "mp3", "flac", "wav", "aac", "m4a", "opus", "ogg",
+}
+
+# Never launched directly — these can run code, so they go through
+# open_application (with its own resolution) instead.
+_NO_DIRECT_OPEN = {
+    ".exe", ".bat", ".cmd", ".com", ".scr", ".msi", ".ps1", ".vbs",
+    ".js", ".jse", ".wsf", ".reg", ".lnk", ".url",
+}
+
+_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 
 _SKIP_DIRS = {
     "$recycle.bin", "appdata", "node_modules", "windows", "program files",
@@ -35,6 +55,79 @@ def _is_windows() -> bool:
 
 def _expand(path: str) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(path))).resolve()
+
+
+def _tokens(text: str) -> list[str]:
+    return [t for t in _TOKEN_SPLIT.split(str(text or "").lower()) if t]
+
+
+def _name_matches(query: str, filename: str, threshold: float = 0.82) -> bool:
+    """Loose file-name match, tolerant of speech-recognition slips.
+
+    ``"harry porter"`` finds ``Harry.Potter.2001.1080p.mkv``: every query
+    word must appear (or nearly appear) in the file name, and the words need
+    not be adjacent or spelled exactly.
+    """
+    wanted = _tokens(query)
+    have = _tokens(filename)
+    if not wanted or not have:
+        return False
+    if "".join(wanted) in "".join(have):
+        return True
+    for token in wanted:
+        if len(token) < 2:
+            continue
+        if any(token == word or token in word or word in token for word in have):
+            continue
+        if any(SequenceMatcher(None, token, word).ratio() >= threshold for word in have):
+            continue
+        return False
+    return True
+
+
+def _fixed_drives() -> list[Path]:
+    """Local fixed disks only.
+
+    Uses GetLogicalDrives/GetDriveType so removable and network drives are
+    left alone (they can be slow or offline).
+    """
+    if not _is_windows():
+        return []
+    try:
+        kernel32 = ctypes.windll.kernel32
+        mask = kernel32.GetLogicalDrives()
+    except Exception:  # noqa: BLE001 - best effort
+        return []
+    drives = []
+    for index in range(26):
+        if not mask & (1 << index):
+            continue
+        letter = f"{chr(65 + index)}:\\"
+        # DRIVE_FIXED == 3
+        if kernel32.GetDriveTypeW(ctypes.c_wchar_p(letter)) != 3:
+            continue
+        drives.append(Path(letter))
+    return drives
+
+
+def _search_roots(folder: str) -> tuple[list[Path], list[str]]:
+    """Where to look, plus a spoken description of the scope.
+
+    An explicit folder wins. Otherwise every fixed drive except the Windows
+    drive is searched, which is what "check if I have X downloaded" means on
+    a machine with a separate data drive. With only one drive, fall back to
+    the user's home folder so the search stays quick.
+    """
+    if str(folder or "").strip():
+        root = _expand(folder)
+        return ([root] if root.is_dir() else []), [str(root)]
+    system_drive = os.environ.get("SystemDrive", "C:").rstrip("\\").upper()
+    others = [d for d in _fixed_drives()
+              if d.drive.rstrip("\\").upper() != system_drive]
+    if others:
+        return others, [str(d) for d in others]
+    home = Path.home()
+    return [home], [str(home)]
 
 
 def _open_folder(path: str = "", _ctx: ToolContext = None) -> dict:
@@ -63,55 +156,99 @@ def _search_files(
     limit: int = DEFAULT_LIMIT,
     _ctx: ToolContext = None,
 ) -> dict:
-    needle = str(query or "").strip().lower()
+    needle = str(query or "").strip()
     if not needle:
         return {"success": False, "output": "What should I look for?"}
-    root = _expand(folder) if str(folder).strip() else Path.home()
-    if not root.is_dir():
-        return {"success": False, "output": f"Not a folder: {root}"}
+    roots, scope = _search_roots(folder)
+    if not roots:
+        return {"success": False, "output": f"Not a folder: {folder}"}
     suffix = str(extension or "").strip().lower().lstrip(".")
     wanted = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
+    deadline = time.monotonic() + MAX_SECONDS
 
     matches: list[str] = []
     examined = 0
-    stack: list[tuple[Path, int]] = [(root, 0)]
-    try:
-        while stack and len(matches) < wanted and examined < MAX_ENTRIES:
-            current, depth = stack.pop()
+    timed_out = False
+    stack: list[tuple[Path, int]] = [(root, 0) for root in roots]
+    while stack and len(matches) < wanted and examined < MAX_ENTRIES:
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
+        current, depth = stack.pop()
+        try:
             with os.scandir(current) as entries:
                 for entry in entries:
                     examined += 1
                     if examined >= MAX_ENTRIES:
                         break
                     name = entry.name
-                    if entry.is_dir(follow_symlinks=False):
-                        if depth + 1 > MAX_DEPTH or name.lower() in _SKIP_DIRS:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth + 1 > MAX_DEPTH or name.lower() in _SKIP_DIRS:
+                                continue
+                            stack.append((Path(entry.path), depth + 1))
                             continue
-                        stack.append((Path(entry.path), depth + 1))
+                    except OSError:
                         continue
-                    if needle not in name.lower():
+                    if not _name_matches(needle, name):
                         continue
                     if suffix and not name.lower().endswith(f".{suffix}"):
                         continue
                     matches.append(entry.path)
                     if len(matches) >= wanted:
                         break
-    except OSError as exc:
-        if not matches:
-            return {"success": False, "output": f"Could not search there: {exc}"}
+        except OSError:
+            continue  # an unreadable folder must not abort the whole search
 
+    where = ", ".join(scope)
+    data = {
+        "files": matches,
+        "searched": examined,
+        "scope": scope,
+        "truncated": timed_out or examined >= MAX_ENTRIES,
+    }
     if not matches:
+        note = " (I stopped early, so there could be more elsewhere.)" if data["truncated"] else ""
         return {
             "success": True,
-            "output": f"No files matching '{query}' in {root}.",
-            "data": {"files": [], "searched": examined, "truncated": examined >= MAX_ENTRIES},
+            "output": f"No, I couldn't find anything matching '{needle}' in {where}.{note}",
+            "data": data,
         }
     shown = "\n".join(matches[:10])
     more = f"\n…and {len(matches) - 10} more" if len(matches) > 10 else ""
+    note = " (search stopped early, so there could be more)" if timed_out else ""
     return {
         "success": True,
-        "output": f"Found {len(matches)} file(s):\n{shown}{more}",
-        "data": {"files": matches, "searched": examined, "truncated": examined >= MAX_ENTRIES},
+        "output": f"Yes — found {len(matches)} file(s):\n{shown}{more}{note}",
+        "data": data,
+    }
+
+
+def _open_path(path: str, _ctx: ToolContext = None) -> dict:
+    """Open a file or folder with its default app (plays a found movie)."""
+    raw = str(path or "").strip()
+    if not raw:
+        return {"success": False, "output": "Which file should I open?"}
+    if not _is_windows():
+        return {"success": False, "output": "Opening files is Windows only."}
+    target = _expand(raw)
+    if not target.exists():
+        return {"success": False, "output": f"I can't find that path: {target}"}
+    if target.is_file() and target.suffix.lower() in _NO_DIRECT_OPEN:
+        return {
+            "success": False,
+            "output": ("That looks like a program, not media — I'll open it with "
+                       "open_application instead."),
+        }
+    try:
+        os.startfile(str(target))  # type: ignore[attr-defined]  # Windows only
+    except Exception as exc:  # noqa: BLE001 - tool boundary
+        return {"success": False, "output": f"Could not open it: {exc}"}
+    verb = "Playing" if target.suffix.lower().lstrip(".") in _MEDIA_EXTS else "Opening"
+    return {
+        "success": True,
+        "output": f"{verb} {target.name}.",
+        "data": {"path": str(target)},
     }
 
 
@@ -174,21 +311,38 @@ def build_tools() -> list:
         Tool(
             name="search_files",
             description=(
-                "Search for files by name inside a folder (default: the user's "
-                "home folder). Searches a few levels deep and returns at most "
-                "'limit' paths; filter with 'extension' (e.g. 'pdf')."
+                "Search the PC for files by name — use this for questions like "
+                "'do I have the Harry Potter movie downloaded?'. With no "
+                "'folder' it searches every local drive except the Windows "
+                "drive; matching tolerates near-miss spelling ('porter' finds "
+                "'potter'). Filter with 'extension' (e.g. 'mkv')."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Part of the file name"},
-                    "folder": {"type": "string", "description": "Where to search"},
+                    "query": {"type": "string", "description": "Words from the file name"},
+                    "folder": {"type": "string",
+                               "description": "Optional folder to search instead of all data drives"},
                     "extension": {"type": "string", "description": "Only this extension"},
                     "limit": {"type": "integer", "description": "Max results (default 25)"},
                 },
                 "required": ["query"],
             },
             handler=_search_files,
+        ),
+        Tool(
+            name="open_path",
+            description=(
+                "Open a specific file or folder with its default program — use "
+                "the path search_files returned to play a movie, song or video. "
+                "Executables are refused; use open_application for those."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Full path to open"}},
+                "required": ["path"],
+            },
+            handler=_open_path,
         ),
         Tool(
             name="get_battery_status",

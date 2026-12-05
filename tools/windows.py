@@ -30,13 +30,61 @@ _ALIASES = {
     "settings": "ms-settings:",
     "control panel": "control.exe",
     "this pc": "explorer.exe",
+    "vs code": "code.exe",
+    "vscode": "code.exe",
+    "visual studio code": "code.exe",
+    "windows terminal": "wt.exe",
+    "terminal": "wt.exe",
+    "notepad++": "notepad++.exe",
 }
+
+# Shortcuts Windows installs its own Start Menu shortcuts into.
+_START_MENU_DIRS = (
+    r"Microsoft\Windows\Start Menu\Programs",
+)
 
 _COMMON_DIRS = [
     Path(os.environ.get("ProgramFiles", "C:/Program Files")),
     Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")),
     Path(os.environ.get("LOCALAPPDATA", "")),
 ]
+
+
+def _start_menu_dirs() -> list[Path]:
+    roots = []
+    for env in ("APPDATA", "PROGRAMDATA"):
+        base = os.environ.get(env)
+        if base:
+            roots.append(Path(base).joinpath(_START_MENU_DIRS[0]))
+    return roots
+
+
+def _shortcut_stem_key(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def _find_start_menu_app(name: str) -> str | None:
+    """Find an installed app through its Start Menu shortcut.
+
+    Covers Chrome, WhatsApp, Spotify, VS Code and friends, which have no PATH
+    entry and no App Paths registration.
+    """
+    wanted = _shortcut_stem_key(name)
+    if not wanted:
+        return None
+    partial = None
+    for base in _start_menu_dirs():
+        if not base.is_dir():
+            continue
+        for shortcut in base.rglob("*.lnk"):
+            stem = _shortcut_stem_key(shortcut.stem)
+            if "uninstall" in stem:
+                continue
+            if stem == wanted:
+                return str(shortcut)
+            if partial is None and (wanted in stem or stem in wanted):
+                partial = str(shortcut)
+    return partial
 
 
 def _resolve_target(name: str) -> str | None:
@@ -47,6 +95,9 @@ def _resolve_target(name: str) -> str | None:
     lowered = name.lower()
     if lowered in _ALIASES:
         return _ALIASES[lowered]
+    if "\\" in name or "/" in name:
+        path = Path(name)
+        return str(path) if path.exists() else None
     if name.lower().endswith(".exe"):
         found = shutil.which(name)
         if found:
@@ -57,26 +108,26 @@ def _resolve_target(name: str) -> str | None:
             for candidate in base.rglob(name):
                 return str(candidate)
         return None
-    if "\\" in name or "/" in name:
-        path = Path(name)
-        if path.exists():
-            return str(path)
-        return None
     # Try a bare executable name on PATH.
     found = shutil.which(name) or shutil.which(f"{name}.exe")
-    return found
+    if found:
+        return found
+    # Installed apps hiding behind a Start Menu shortcut (Chrome, Spotify…).
+    return _find_start_menu_app(name)
 
 
 def _open_application(name: str, _ctx: ToolContext) -> dict:
     target = _resolve_target(name)
     if not target:
-        return {"success": False, "output": f"Could not find application '{name}'"}
+        return {"success": False, "output": f"I couldn't find '{name}' installed on this PC."}
     try:
         if target.startswith("ms-settings:"):
             subprocess.Popen(["explorer.exe", target])  # noqa: S603 - fixed prefix
+        elif target.lower().endswith(".lnk"):
+            os.startfile(target)  # type: ignore[attr-defined]  # Windows only
         else:
             subprocess.Popen([target], shell=False)  # noqa: S603 - no shell, safe path
-        return {"success": True, "output": f"Opened {name}", "data": {"target": target}}
+        return {"success": True, "output": f"Opened {name}.", "data": {"target": target}}
     except OSError as exc:
         return {"success": False, "output": f"Failed to open {name}: {exc}"}
 
@@ -177,15 +228,122 @@ def _focus_window(name: str, _ctx: ToolContext) -> dict:
     return {"success": False, "output": f"No open window found for '{name}'"}
 
 
+def _app_name(exe: str, title: str = "") -> str:
+    """Human-friendly application name for a window row."""
+    base = os.path.basename(exe or "").lower().replace(".exe", "")
+    known = {
+        "chrome": "Chrome", "msedge": "Edge", "firefox": "Firefox",
+        "brave": "Brave", "code": "Visual Studio Code", "explorer": "File Explorer",
+        "notepad": "Notepad", "winword": "Word", "excel": "Excel",
+        "powerpnt": "PowerPoint", "vlc": "VLC", "spotify": "Spotify",
+        "discord": "Discord", "whatsapp": "WhatsApp", "telegram": "Telegram",
+        "slack": "Slack", "teams": "Teams", "cmd": "Command Prompt",
+        "windowsterminal": "Windows Terminal", "wt": "Windows Terminal",
+        "powershell": "PowerShell", "chrome_proxy": "Chrome",
+    }
+    if base in known:
+        return known[base]
+    if base:
+        return base.replace("_", " ").title()
+    # No exe path (e.g. a store app): fall back to the title's tail.
+    tail = (title or "").split(" - ")[-1].strip()
+    return tail or "Unknown app"
+
+
+def _summarize_apps(rows: list[dict]) -> list[dict]:
+    """Group window rows by application, keeping the first title seen."""
+    order: list[str] = []
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        name = _app_name(row.get("exe", ""), row.get("title", ""))
+        if name not in grouped:
+            grouped[name] = {"name": name, "titles": []}
+            order.append(name)
+        grouped[name]["titles"].append(row.get("title", ""))
+    return [grouped[name] for name in order]
+
+
 def _list_open_windows(_ctx: ToolContext) -> dict:
     try:
-        titles = [row["title"] for row in _open_windows()]
+        rows = _open_windows()
     except Exception as exc:
         return {"success": False, "output": f"Could not list windows: {exc}"}
-    if not titles:
-        return {"success": True, "output": "No open windows.", "data": {"windows": []}}
-    return {"success": True, "output": "; ".join(titles[:25]),
-            "data": {"windows": titles[:25]}}
+    if not rows:
+        return {"success": True, "output": "No windows are open.",
+                "data": {"windows": [], "apps": []}}
+    apps = _summarize_apps(rows)
+    titles = [row["title"] for row in rows]
+    parts = []
+    for app in apps[:12]:
+        count = len(app["titles"])
+        suffix = f" ({count} windows)" if count > 1 else ""
+        parts.append(f"{app['name']}{suffix}")
+    output = f"{len(apps)} application(s), {len(rows)} window(s): " + "; ".join(parts)
+    return {
+        "success": True,
+        "output": output,
+        "data": {"windows": titles[:25], "apps": apps[:25]},
+    }
+
+
+_ACTIONS = {
+    "minimize": "minimized",
+    "maximize": "maximized",
+    "restore": "restored",
+    "focus": "switched to",
+}
+
+
+def _window_action(action: str, name: str = "", _ctx: ToolContext = None) -> dict:
+    """Minimise / maximise / restore / focus a window.
+
+    With no name the foreground window is the target, so "minimize this" and
+    "maximize it" work without the assistant having to ask which window.
+    Closing goes through close_application so it keeps its confirmation.
+    """
+    import win32con  # type: ignore
+    import win32gui  # type: ignore
+
+    verb = _ACTIONS.get(str(action or "").strip().lower())
+    if verb is None:
+        return {"success": False,
+                "output": f"Unknown window action '{action}'. Try: {', '.join(_ACTIONS)}."}
+    wanted = str(name or "").strip()
+    try:
+        if wanted:
+            match = None
+            for row in _open_windows():
+                if _window_matches(wanted, row["title"], row["exe"]):
+                    match = row
+                    break
+            if match is None:
+                return {"success": False,
+                        "output": f"No open window found for '{wanted}'."}
+            hwnd, title = match["hwnd"], match["title"]
+        else:
+            hwnd = win32gui.GetForegroundWindow()
+            title = win32gui.GetWindowText(hwnd) or "the active window"
+        if not hwnd:
+            return {"success": False, "output": "There is no active window."}
+
+        key = str(action).strip().lower()
+        if key == "minimize":
+            if win32gui.IsIconic(hwnd):
+                return {"success": True, "output": f"{title} is already minimized.",
+                        "data": {"title": title}}
+            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+        elif key == "maximize":
+            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+        elif key == "restore":
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        elif key == "focus":
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.SetForegroundWindow(hwnd)
+    except Exception as exc:  # noqa: BLE001 - tool boundary
+        return {"success": False, "output": f"Could not {action} the window: {exc}"}
+    return {"success": True, "output": f"{verb.capitalize()} {title}.",
+            "data": {"title": title, "action": key}}
 
 
 def _get_active_window(_ctx: ToolContext) -> dict:
@@ -208,8 +366,9 @@ def build_tools() -> list:
         Tool(
             name="open_application",
             description=(
-                "Open or launch an application on Windows. Accepts an app name "
-                "(e.g. 'notepad', 'calculator'), an .exe name, or a full path."
+                "Open or launch an application on Windows. Accepts a friendly "
+                "name ('notepad', 'chrome', 'whatsapp', 'vs code', 'spotify'), "
+                "an .exe name, or a full path. Use open_website for websites."
             ),
             parameters={
                 "type": "object",
@@ -262,8 +421,35 @@ def build_tools() -> list:
         ),
         Tool(
             name="list_open_windows",
-            description="List the titles of the windows that are currently open.",
+            description=(
+                "List which applications and windows are currently open, grouped "
+                "by application with their window titles."
+            ),
             parameters={"type": "object", "properties": {}},
             handler=_list_open_windows,
+        ),
+        Tool(
+            name="window_action",
+            description=(
+                "Minimize, maximize, restore or focus a window, or switch to it. "
+                "Omit 'name' to act on the window the user is currently looking "
+                "at (for 'minimize this'); give 'name' as an app or title "
+                "fragment (e.g. 'chrome', 'notepad'). Use close_application to "
+                "close one."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["minimize", "maximize", "restore", "focus"],
+                        "description": "What to do with the window",
+                    },
+                    "name": {"type": "string",
+                             "description": "App or title fragment; empty = active window"},
+                },
+                "required": ["action"],
+            },
+            handler=_window_action,
         ),
     ]

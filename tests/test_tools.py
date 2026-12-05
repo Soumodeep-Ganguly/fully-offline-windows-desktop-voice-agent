@@ -300,3 +300,243 @@ def test_schemas_for_is_case_insensitive():
     registry = _timers_registry(_ToolSettings())
     names = {s["function"]["name"] for s in registry.schemas_for("Lock my WORKSTATION")}
     assert "lock_workstation" in names
+
+
+# ------------------------------------------------ browser / website helpers
+
+
+def test_site_url_resolves_names_domains_and_searches():
+    from tools.browser import _site_key, _site_url
+
+    assert _site_key("open youtube for me") == "youtube"
+    assert _site_url("youtube").startswith("https://www.youtube.com")
+    assert _site_url("github.com") == "https://github.com"
+    assert "search_query=lo-fi+beats" in _site_url("youtube", "lo-fi beats")
+    assert _site_url("") is None
+
+
+def test_open_website_uses_default_browser(monkeypatch):
+    import tools.browser as browser
+
+    opened = []
+    monkeypatch.setattr(browser.webbrowser, "open", opened.append)
+    result = browser._open_website("youtube", "", "", None)
+    assert result["success"] is True
+    assert opened == ["https://www.youtube.com"]
+
+
+def test_open_website_launches_named_browser(monkeypatch):
+    import tools.browser as browser
+
+    monkeypatch.setattr(
+        browser, "installed_browsers",
+        lambda refresh=False: [browser.Browser("brave", "Brave", r"C:\brave\brave.exe")],
+    )
+    launched = []
+    monkeypatch.setattr(browser, "_launch", lambda exe, url: launched.append((exe, url)))
+
+    result = browser._open_website("youtube", "brave", "", None)
+    assert result["success"] is True
+    assert launched == [(r"C:\brave\brave.exe", "https://www.youtube.com")]
+    assert "Brave" in result["output"]
+
+
+def test_open_website_missing_browser_suggests_installed(monkeypatch):
+    import tools.browser as browser
+
+    monkeypatch.setattr(
+        browser, "installed_browsers",
+        lambda refresh=False: [
+            browser.Browser("chrome", "Chrome", r"C:\chrome.exe"),
+            browser.Browser("brave", "Brave", r"C:\brave.exe"),
+        ],
+    )
+    result = browser._open_website("youtube", "firefox", "", None)
+    assert result["success"] is False
+    assert "Firefox" in result["output"]
+    assert "Chrome" in result["output"] and "Brave" in result["output"]
+    assert result["data"]["available"] == ["Chrome", "Brave"]
+
+
+# --------------------------------------------------- file search + open_path
+
+
+def test_name_matches_tolerates_speech_slips():
+    from tools.desktop import _name_matches
+
+    assert _name_matches("harry porter", "Harry.Potter.2001.1080p.mkv")
+    assert not _name_matches("harry porter", "Harry.Styles.Concert.mkv")
+    assert not _name_matches("", "anything.mkv")
+
+
+def test_search_roots_skips_the_system_drive(monkeypatch):
+    from tools import desktop
+
+    monkeypatch.setattr(desktop, "_fixed_drives",
+                        lambda: [Path("C:\\"), Path("D:\\"), Path("E:\\")])
+    monkeypatch.setenv("SystemDrive", "C:")
+    roots, scope = desktop._search_roots("")
+    assert [str(r) for r in roots] == ["D:\\", "E:\\"]
+    assert scope == ["D:\\", "E:\\"]
+
+
+def test_open_path_refuses_programs(tmp_path):
+    from tools import desktop
+
+    exe = tmp_path / "evil.exe"
+    exe.write_text("x", encoding="utf-8")
+    result = desktop._open_path(str(exe), None)
+    assert result["success"] is False
+    assert "program" in result["output"].lower()
+
+
+# ------------------------------------------------------- typing into windows
+
+
+def test_type_text_sends_unicode_and_normalises_newlines(monkeypatch):
+    from tools import system
+
+    sent = []
+    monkeypatch.setattr(system, "_send_unicode_text", sent.append)
+    result = system._type_text("héllo 😀\r\nworld", None)
+    assert result["success"] is True
+    assert sent == ["héllo 😀\nworld"]
+
+
+def test_type_text_rejects_overlong_text():
+    from tools import system
+
+    result = system._type_text("x" * (system._MAX_TEXT + 1), None)
+    assert result["success"] is False
+    assert "too long" in result["output"].lower()
+
+
+def test_type_into_window_focuses_types_and_submits(monkeypatch):
+    from tools import system, windows
+
+    monkeypatch.setattr(system.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        windows, "_focus_window",
+        lambda name, ctx: {"success": True, "output": "ok", "data": {"title": name}},
+    )
+    calls = []
+    monkeypatch.setattr(system, "_send_unicode_text", lambda text: calls.append(("type", text)))
+    monkeypatch.setattr(system, "_send_key", lambda vk: calls.append(("key", vk)))
+
+    result = system._type_into_window("cats", "chrome", True, None)
+    assert result["success"] is True
+    assert calls == [("type", "cats"), ("key", system._VK["enter"])]
+    assert result["data"]["window"] == "chrome"
+
+
+def test_type_into_window_aborts_when_window_missing(monkeypatch):
+    from tools import system, windows
+
+    monkeypatch.setattr(
+        windows, "_focus_window",
+        lambda name, ctx: {"success": False, "output": "No open window found for 'slack'."},
+    )
+    typed = []
+    monkeypatch.setattr(system, "_send_unicode_text", typed.append)
+
+    result = system._type_into_window("hi", "slack", False, None)
+    assert result["success"] is False
+    assert typed == []
+
+
+# ---------------------------------------------- window grouping (pure logic)
+
+
+def test_window_summary_groups_by_application():
+    from tools.windows import _app_name, _summarize_apps
+
+    assert _app_name(r"C:\...\chrome.exe") == "Chrome"
+    assert _app_name(r"C:\...\Code.exe") == "Visual Studio Code"
+
+    rows = [
+        {"title": "Inbox - Gmail", "exe": r"C:\...\chrome.exe"},
+        {"title": "Docs - Google Chrome", "exe": r"C:\...\chrome.exe"},
+        {"title": "main.py - Visual Studio Code", "exe": r"C:\...\Code.exe"},
+    ]
+    apps = _summarize_apps(rows)
+    assert [a["name"] for a in apps] == ["Chrome", "Visual Studio Code"]
+    assert len(apps[0]["titles"]) == 2
+
+
+# ------------------------------------------------- new tools reach the model
+
+
+def test_schemas_for_selects_new_tools():
+    from tools import browser, desktop, system, windows
+
+    context = ToolContext()
+    context.settings = _ToolSettings()
+    registry = ToolRegistry(context)
+    registry.register_many(browser.build_tools())
+    registry.register_many(desktop.build_tools())
+    registry.register_many(system.build_tools())
+    registry.register_many(windows.build_tools())
+
+    def names(text):
+        return {s["function"]["name"] for s in registry.schemas_for(text)}
+
+    assert "open_website" in names("open youtube in firefox")
+    assert "window_action" in names("minimize this window")
+    assert "type_into_window" in names("type hello in notepad")
+    assert "search_files" in names("do I have the harry potter movie downloaded")
+    assert "open_path" in names("play the movie")
+
+
+def test_new_tool_schemas_are_valid():
+    from tools import browser, desktop, system, windows
+    from tools.permissions import validate_parameters
+
+    samples = {
+        "open_website": {"site": "youtube"},
+        "window_action": {"action": "minimize"},
+        "open_path": {"path": "C:\\movie.mp4"},
+        "type_into_window": {"text": "hi"},
+    }
+    tools = browser.build_tools() + desktop.build_tools() + system.build_tools() + windows.build_tools()
+    for tool in tools:
+        if tool.name not in samples:
+            continue
+        validate_parameters(tool.parameters, samples[tool.name])
+        assert tool.parameters["type"] == "object"
+        assert tool.description
+
+
+def test_window_action_cannot_close_without_confirmation():
+    # Closing must stay on close_application (CONFIRM), never a safe tool.
+    from tools.windows import _ACTIONS, build_tools
+
+    by_name = {t.name: t for t in build_tools()}
+    assert "close" not in _ACTIONS
+    assert by_name["window_action"].permission == PermissionLevel.SAFE
+    assert by_name["close_application"].permission == PermissionLevel.CONFIRM
+
+
+def test_open_website_reuses_browser_used_this_session(monkeypatch):
+    import tools.browser as browser
+    from tools.registry import ToolContext
+
+    monkeypatch.setattr(
+        browser, "installed_browsers",
+        lambda refresh=False: [browser.Browser("chrome", "Chrome", r"C:\chrome.exe")],
+    )
+    launched = []
+    monkeypatch.setattr(browser, "_launch", lambda exe, url: launched.append((exe, url)))
+    opened = []
+    monkeypatch.setattr(browser.webbrowser, "open", opened.append)
+
+    ctx = ToolContext()
+    browser._open_website("youtube", "chrome", "", ctx)
+    result = browser._open_website("youtube", "", "marjava song", ctx)
+
+    assert result["success"] is True
+    assert opened == []  # never fell back to the default browser
+    assert launched[1] == (
+        r"C:\chrome.exe",
+        "https://www.youtube.com/results?search_query=marjava+song",
+    )
+    assert "Chrome" in result["output"]

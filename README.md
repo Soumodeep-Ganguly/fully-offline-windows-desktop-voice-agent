@@ -17,7 +17,7 @@ ever leaves your computer.
 | Voice activity detection | **Silero VAD** (ONNX Runtime), ~800 ms silence = speech end                           |
 | Text-to-speech           | **Kokoro** (ONNX, CPU) — Piper as an optional fallback                                |
 | Agent LLM                | **Ollama** — local model (e.g. `qwen3.5:4b`) offline; auto-switches to a **cloud model** (e.g. `deepseek-v4-flash:cloud`) when online. Optional hosted providers: **OpenAI, Groq, OpenRouter, Google Gemini** |
-| Tool calling             | Registered tools only — apps/windows, folders + file search, clipboard, notes, memory, timers, media keys, battery, screen lock, time, system info (28 tools; see [TOOLS.md](TOOLS.md)) |
+| Tool calling             | Registered tools only — apps/windows, websites + browsers, folders + file search, clipboard, notes, memory, timers, media keys, battery, screen lock, typing, time, system info (32 tools; see [TOOLS.md](TOOLS.md)) |
 | Media & volume           | Voice control of play/pause, next/previous, stop, mute and volume (media key taps)    |
 | Timers & reminders       | "set a timer for 5 minutes" — a tray balloon plus a spoken alert when it fires; persisted across restarts |
 | Memory                   | **SQLite** (conversations, messages, memories, notes, timers, install history)          |
@@ -289,7 +289,7 @@ thinking and starts speaking ~8 s after you stop talking:
 | `llm.` setting | Default | Why |
 | --- | --- | --- |
 | `thinking` | `false` | Reasoning models (Qwen3.5, Gemma 4) otherwise emit hundreds of hidden chain-of-thought tokens *before* the first word — minutes on CPU. Set `true` for deeper answers at the cost of that wait. |
-| `tool_selection` | `auto` | Only the tool schemas the utterance could use are sent. All 28 together are ~2,300 prompt tokens, and Ollama re-reads the whole prompt whenever the user message changes (~19 s per turn). `all` sends every tool every time. |
+| `tool_selection` | `auto` | Only the tool schemas the utterance could use are sent. All 32 together are ~2,500 prompt tokens, and Ollama re-reads the whole prompt whenever the user message changes (~19 s per turn). `all` sends every tool every time. |
 | `max_reply_tokens` | `320` | Caps a rambling reply (and its spoken length); `0` removes the cap. |
 | `keep_alive` | `30m` | How long the model stays loaded; a reload costs tens of seconds on first use. |
 | `warm_on_start` | `true` | Loads the model in the background at startup so the first turn is not cold. |

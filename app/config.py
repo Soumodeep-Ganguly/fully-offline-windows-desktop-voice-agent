@@ -165,6 +165,7 @@ class Settings:
 
     def set_api_key(self, provider: str, value: str) -> None:
         self.set(f"llm.api_keys.{provider}", value.strip())
+        self.save()
 
     @property
     def provider_label(self) -> str:
@@ -241,6 +242,7 @@ class Settings:
 
     def set_provider_models(self, provider: str, models: list[str]) -> None:
         self.set(f"llm.provider_models.{provider}", list(models))
+        self.save()
 
     def recent_models(self, provider: str, limit: int = 5) -> list[str]:
         """Model ids used most recently with ``provider``, newest first."""

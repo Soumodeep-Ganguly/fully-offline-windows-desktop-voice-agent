@@ -6,6 +6,7 @@ import ctypes
 import datetime as dt
 import json
 import time
+from ctypes import wintypes
 
 from tools.registry import ToolContext, Tool
 
@@ -19,46 +20,158 @@ _VK = {
     "pageup": 0x21, "pagedown": 0x22,
 }
 
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_MAX_TEXT = 2000
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+def _key_input(vk: int, scan: int, flags: int) -> _INPUT:
+    inp = _INPUT()
+    inp.type = _INPUT_KEYBOARD
+    inp.u.ki.wVk = vk
+    inp.u.ki.wScan = scan
+    inp.u.ki.dwFlags = flags
+    return inp
+
+
+def _send_inputs(inputs: list[_INPUT]) -> None:
+    """One SendInput batch — kept small so tests can fake the hardware."""
+    if not inputs:
+        return
+    user32 = ctypes.windll.user32
+    array = (_INPUT * len(inputs))(*inputs)
+    sent = user32.SendInput(len(inputs), array, ctypes.sizeof(_INPUT))
+    if sent != len(inputs):
+        raise OSError(f"SendInput accepted {sent} of {len(inputs)} events")
+
 
 def _send_key(vk: int) -> None:
-    user32 = ctypes.windll.user32
-    INPUT_KEYBOARD = 1
-    KEYEVENTF_KEYUP = 0x0002
-
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [
-            ("wVk", ctypes.c_ushort),
-            ("wScan", ctypes.c_ushort),
-            ("dwFlags", ctypes.c_ulong),
-            ("time", ctypes.c_ulong),
-            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-        ]
-
-    class INPUT(ctypes.Structure):
-        _anonymous_ = ("ki",)
-        _fields_ = [("type", ctypes.c_ulong), ("ki", KEYBDINPUT)]
-
-    down = INPUT()
-    down.type = INPUT_KEYBOARD
-    down.wVk = vk
-    up = INPUT()
-    up.type = INPUT_KEYBOARD
-    up.wVk = vk
-    up.dwFlags = KEYEVENTF_KEYUP
-    user32.SendInput(2, ctypes.byref(down), ctypes.sizeof(INPUT))
+    _send_inputs([_key_input(vk, 0, 0), _key_input(vk, 0, _KEYEVENTF_KEYUP)])
     time.sleep(0.03)
-    user32.SendInput(2, ctypes.byref(up), ctypes.sizeof(INPUT))
+
+
+def _utf16_units(text: str) -> list[int]:
+    """UTF-16 code units — surrogate pairs included, so emoji work too."""
+    encoded = text.encode("utf-16-le")
+    return [int.from_bytes(encoded[i:i + 2], "little")
+            for i in range(0, len(encoded), 2)]
+
+
+def _send_unicode_text(text: str) -> None:
+    """Type arbitrary Unicode via KEYEVENTF_UNICODE (works in any app)."""
+    events: list[_INPUT] = []
+    for char in text:
+        if char == "\n":
+            events.append(_key_input(_VK["enter"], 0, 0))
+            events.append(_key_input(_VK["enter"], 0, _KEYEVENTF_KEYUP))
+        elif char == "\t":
+            events.append(_key_input(_VK["tab"], 0, 0))
+            events.append(_key_input(_VK["tab"], 0, _KEYEVENTF_KEYUP))
+        else:
+            for unit in _utf16_units(char):
+                events.append(_key_input(0, unit, _KEYEVENTF_UNICODE))
+                events.append(_key_input(0, unit, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP))
+    _send_inputs(events)
+
+
+def _clean_text(text: str) -> str:
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _type_text(text: str, _ctx: ToolContext = None) -> dict:
-    if len(text) > 2000:
-        return {"success": False, "output": "Text too long to type"}
+    text = _clean_text(text)
+    if len(text) > _MAX_TEXT:
+        return {"success": False,
+                "output": f"That's too long to type (max {_MAX_TEXT} characters)."}
     try:
-        for char in text:
-            ctypes.windll.user32.keybd_event(0, ord(char), 0, 0)
+        _send_unicode_text(text)
         return {"success": True, "output": "Typed."}
     except Exception as exc:
         return {"success": False, "output": f"Could not type: {exc}"}
+
+
+def _type_into_window(
+    text: str,
+    window: str = "",
+    press_enter: bool = False,
+    _ctx: ToolContext = None,
+) -> dict:
+    """Type (or search) inside a named open application.
+
+    Focuses the window first when one is given, so "type hello in notepad" and
+    "search for cats in chrome" land in the right place instead of whatever
+    happened to have focus.
+    """
+    text = _clean_text(text)
+    if len(text) > _MAX_TEXT:
+        return {"success": False,
+                "output": f"That's too long to type (max {_MAX_TEXT} characters)."}
+    target = str(window or "").strip()
+    if not text and not press_enter:
+        return {"success": False, "output": "What should I type?"}
+    if target:
+        from tools.windows import _focus_window
+
+        focused = _focus_window(target, _ctx)
+        if not focused.get("success"):
+            return {"success": False,
+                    "output": focused.get("output")
+                    or f"I couldn't find a window called '{target}'."}
+        time.sleep(0.2)  # give the target window time to take keyboard focus
+    try:
+        if text:
+            _send_unicode_text(text)
+        if press_enter:
+            _send_key(_VK["enter"])
+    except Exception as exc:
+        return {"success": False, "output": f"Could not type: {exc}"}
+    where = f" into {target}" if target else ""
+    output = f"Typed{where}"
+    if press_enter:
+        output += " and pressed Enter"
+    return {
+        "success": True,
+        "output": output + ".",
+        "data": {"window": target, "pressed_enter": bool(press_enter)},
+    }
 
 
 def _press_key(key: str, _ctx: ToolContext = None) -> dict:
@@ -138,9 +251,31 @@ def build_tools() -> list:
              parameters={"type": "object", "properties": {}}, handler=_get_current_date),
         Tool(name="get_system_info", description="Return OS, CPU, and RAM information.",
              parameters={"type": "object", "properties": {}}, handler=_get_system_info),
-        Tool(name="type_text", description="Type text into the focused window.",
+        Tool(name="type_text",
+             description=("Type text (any Unicode, including emoji) into the "
+                          "focused window."),
              parameters={"type": "object", "properties": {"text": {"type": "string"}},
                          "required": ["text"]}, handler=_type_text),
+        Tool(name="type_into_window",
+             description=(
+                 "Type or search inside an open application. Use this for "
+                 "'type hello in notepad' or 'search for cats in chrome': it "
+                 "focuses the named window first, types the text, and can press "
+                 "Enter to submit a search. Omit 'window' to type into whatever "
+                 "is focused."
+             ),
+             parameters={
+                 "type": "object",
+                 "properties": {
+                     "text": {"type": "string", "description": "The text to type"},
+                     "window": {"type": "string",
+                                "description": "App or window-title fragment; empty = focused window"},
+                     "press_enter": {"type": "boolean",
+                                     "description": "Press Enter after typing (e.g. to submit a search)"},
+                 },
+                 "required": ["text"],
+             },
+             handler=_type_into_window),
         Tool(name="press_key",
              description="Press a single key (e.g. enter, tab, space, esc, up, down).",
              parameters={"type": "object", "properties": {"key": {"type": "string"}},

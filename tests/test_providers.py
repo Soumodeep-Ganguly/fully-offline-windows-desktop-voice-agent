@@ -89,6 +89,12 @@ def test_provider_models_cache_roundtrip(tmp_path):
     # Cached ids come back from known_models even before any live fetch.
     assert "qwen/qwen3-32b" in known_models("groq", s)
 
+    # The cache is persisted, not just held in memory.
+    reloaded = Settings(path=tmp_path / "config.json")
+    assert reloaded.provider_models("groq") == [
+        "llama-3.3-70b-versatile", "qwen/qwen3-32b"
+    ]
+
 
 def test_is_chat_model_filters_non_chat_entries():
     assert is_chat_model("llama-3.3-70b-versatile")
@@ -538,3 +544,7 @@ def test_api_key_roundtrip(tmp_path):
     assert s.api_key("groq") == ""
     s.set_api_key("groq", " gsk_test_123 ")
     assert s.api_key("groq") == "gsk_test_123"
+
+    # Keys survive a restart without the user retyping them.
+    reloaded = Settings(path=tmp_path / "config.json")
+    assert reloaded.api_key("groq") == "gsk_test_123"

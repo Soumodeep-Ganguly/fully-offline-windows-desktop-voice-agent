@@ -93,6 +93,8 @@
     "timeout": 120,
     "thinking": false,
     "max_reply_tokens": 320,
+    "history_turns": 4,
+    "history_max_chars": 600,
     "tool_selection": "auto",
     "warm_on_start": true,
     "tools_enabled": true,
