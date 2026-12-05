@@ -4,7 +4,7 @@ Every capability the assistant can act on is a registered tool. The LLM never
 runs code directly: it emits a tool name plus JSON arguments, and
 `ToolRegistry.execute` (`tools/registry.py`) validates, confirms and runs it.
 
-33 tools are defined; **32 are registered at startup** and `run_shell_command`
+34 tools are defined; **33 are registered at startup** and `run_shell_command`
 is registered only when `tools.shell_enabled` is on (default: off).
 
 `*` marks a required argument. Argument types are the ones declared in the
@@ -106,14 +106,22 @@ player has focus and needs no per-app integration.
 
 | Tool | Permission | Arguments |
 | --- | --- | --- |
-| `open_website` | safe | `site*` (string — site name, domain or URL), `browser` (string — `chrome`, `brave`, `firefox`, `edge`…; empty = reuse the browser used this session, else default), `query` (string — optional on-site search) |
+| `open_website` | safe | `site*` (string — site name, domain or URL), `browser` (string — `chrome`, `brave`, `firefox`, `edge`…; empty = reuse the browser used this session, else default), `query` (string — optional on-site search; reuses the open tab) |
+| `play_youtube` | safe | `query*` (string — song/artist/video to search for), `browser` (string — empty = the browser used this session) |
 | `open_url` | safe | `url*` (string) — `http(s)` URL or bare domain; anything else is rejected |
 
 `open_website` knows common sites by name (`youtube`, `gmail`, `whatsapp`,
 `github`, `netflix`, `spotify`, `chatgpt`, …) and turns "open youtube for me"
-or "search youtube for lo-fi" into the right URL. When a named browser is not
-installed it lists the ones that are, so the assistant can ask which to use
-instead of failing silently.
+or "search youtube for lo-fi" into the right URL. A follow-up search focuses the
+open browser window and navigates the **current tab** (Ctrl+L) instead of
+opening another one; explicit "open" requests still launch the browser. When a
+named browser is not installed it lists the ones that are, so the assistant can
+ask which to use instead of failing silently.
+
+`play_youtube` scrapes the first `videoId` from YouTube's results page for the
+query, then opens `watch?v=<id>&autoplay=1` in the same tab. It is the right
+tool for "play christmas songs" / "play the first song there"; `media_control`
+only sends play/pause/next keys and `open_path` is for local files.
 
 ## Shell — `tools/shell.py` (opt-in)
 

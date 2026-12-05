@@ -1,14 +1,15 @@
-"""Browser tools — open a site in the default or a named browser.
+"""Browser tools — open a site, search on it, or play the first result.
 
 Two extras make voice phrasing work:
 
 * well-known sites are recognised by name ("open youtube for me"), including
   a search on that site ("search youtube for lo-fi beats");
-* when the user names a browser that is not installed, the result says which
-  ones are, so the assistant can ask instead of failing silently.
+* a follow-up search reuses the browser tab that is already open (Ctrl+L in the
+  existing window) instead of piling up new tabs, and ``play_youtube`` opens the
+  first search result on its watch page so it starts playing.
 
-Nothing here automates a browser; it hands a URL to an executable (or to the
-system default handler) and returns.
+When the user names a browser that is not installed, the result says which ones
+are, so the assistant can ask instead of failing silently.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
@@ -285,17 +287,60 @@ def _launch(exe: str, url: str) -> None:
     subprocess.Popen([exe, url], shell=False, close_fds=True)  # noqa: S603 - fixed exe path
 
 
-def _open_website(site: str, browser: str = "", query: str = "",
-                  _ctx: ToolContext = None) -> dict:
-    url = _site_url(site, query)
-    if not url:
-        return {"success": False, "output": "Which site should I open?"}
-    label = _site_label(site, url)
+def _exe_key(exe: str) -> str:
+    """Normalise a process exe name to the browser key used in ``_BROWSERS``."""
+    base = os.path.basename(str(exe or "")).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return {
+        "msedge": "edge", "bravebrowser": "brave",
+        "launcher": "opera", "chrome_proxy": "chrome",
+    }.get(base, base)
+
+
+def _navigate_open_window(browser_key: str, url: str) -> bool:
+    """Reuse the open browser's current tab and navigate it to ``url``.
+
+    Focuses the window, presses Ctrl+L to reach the address bar, types the URL
+    and presses Enter. Returns False when no matching window is open so the
+    caller can fall back to launching the browser with the URL.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        from tools.system import _VK, _send_hotkey, _send_key, _send_unicode_text
+        from tools.windows import _open_windows
+    except Exception:
+        return False
+    try:
+        row = next((r for r in _open_windows()
+                    if _exe_key(r.get("exe", "")) == browser_key), None)
+    except Exception:
+        return False
+    if row is None:
+        return False
+    try:
+        import win32con  # type: ignore
+        import win32gui  # type: ignore
+
+        hwnd = row["hwnd"]
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        win32gui.SetForegroundWindow(hwnd)
+        time.sleep(0.25)  # let the window take keyboard focus
+        _send_hotkey(["ctrl", "l"])
+        time.sleep(0.1)
+        _send_unicode_text(url)
+        _send_key(_VK["enter"])
+        return True
+    except Exception:
+        return False
+
+
+def _navigate(url: str, browser: str = "", _ctx: ToolContext = None,
+              same_tab: bool = False) -> dict:
+    """Open ``url`` in ``browser`` (or default), optionally reusing a tab."""
     wanted = str(browser or "").strip()
-    if not wanted and _ctx is not None:
-        # Reuse the browser opened earlier this session rather than silently
-        # falling back to the default browser for a follow-up request.
-        wanted = str(getattr(_ctx, "last_browser", "") or "").strip()
     if not wanted:
         try:
             webbrowser.open(url)
@@ -303,8 +348,8 @@ def _open_website(site: str, browser: str = "", query: str = "",
             return {"success": False, "output": f"Could not open the site: {exc}"}
         return {
             "success": True,
-            "output": f"Opening {label} in your default browser.",
-            "data": {"url": url, "browser": ""},
+            "output": "Opening in your default browser.",
+            "data": {"url": url, "browser": "", "label": "", "reused": False},
         }
 
     browsers = installed_browsers()
@@ -325,16 +370,102 @@ def _open_website(site: str, browser: str = "", query: str = "",
             "data": {"missing": missing, "available": available, "url": url},
         }
 
-    try:
-        _launch(chosen.exe, url)
-    except Exception as exc:  # noqa: BLE001 - tool boundary
-        return {"success": False, "output": f"Could not start {chosen.label}: {exc}"}
+    reused = bool(same_tab) and _navigate_open_window(chosen.key, url)
+    if not reused:
+        try:
+            _launch(chosen.exe, url)
+        except Exception as exc:  # noqa: BLE001 - tool boundary
+            return {"success": False, "output": f"Could not start {chosen.label}: {exc}"}
     if _ctx is not None:
         _ctx.last_browser = chosen.key
     return {
         "success": True,
-        "output": f"Opening {label} in {chosen.label}.",
-        "data": {"url": url, "browser": chosen.label.lower()},
+        "output": f"Opening in {chosen.label}.",
+        "data": {"url": url, "browser": chosen.key,
+                 "label": chosen.label, "reused": reused},
+    }
+
+
+def _open_website(site: str, browser: str = "", query: str = "",
+                  _ctx: ToolContext = None) -> dict:
+    url = _site_url(site, query)
+    if not url:
+        return {"success": False, "output": "Which site should I open?"}
+    label = _site_label(site, url)
+    wanted = str(browser or "").strip()
+    if not wanted and _ctx is not None:
+        # Reuse the browser opened earlier this session rather than silently
+        # falling back to the default browser for a follow-up request.
+        wanted = str(getattr(_ctx, "last_browser", "") or "").strip()
+    # A search on a site the user already has open should replace that tab,
+    # not open yet another one.
+    same_tab = bool(str(query or "").strip())
+    result = _navigate(url, wanted, _ctx, same_tab=same_tab)
+    if not result["success"]:
+        return result
+    where = result["data"].get("label")
+    if where:
+        output = f"Opening {label} in {where}"
+        output += " in the same tab." if result["data"].get("reused") else "."
+    else:
+        output = f"Opening {label} in your default browser."
+    return {
+        "success": True,
+        "output": output,
+        "data": {"url": url, "browser": result["data"].get("browser", ""),
+                 "reused": bool(result["data"].get("reused"))},
+    }
+
+
+def _youtube_first_video(query: str, timeout: float = 10.0) -> str | None:
+    """First video id on YouTube's results page for ``query`` (or None)."""
+    import re
+
+    import requests  # lazy: keeps the tool import light
+
+    resp = requests.get(
+        "https://www.youtube.com/results",
+        params={"search_query": query},
+        headers={
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) "
+                           "Chrome/126.0 Safari/537.36"),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    match = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', resp.text or "")
+    return match.group(1) if match else None
+
+
+def _play_youtube(query: str, browser: str = "",
+                  _ctx: ToolContext = None) -> dict:
+    """Search YouTube and play the first result in the current browser tab."""
+    query = str(query or "").strip()
+    if not query:
+        return {"success": False, "output": "What should I play?"}
+    try:
+        video_id = _youtube_first_video(query)
+    except Exception as exc:  # noqa: BLE001 - network/tool boundary
+        return {"success": False, "output": f"I couldn't look that up on YouTube: {exc}"}
+    if not video_id:
+        return {"success": False, "output": f"I couldn't find a video for {query}."}
+
+    url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1"
+    wanted = str(browser or "").strip()
+    if not wanted and _ctx is not None:
+        wanted = str(getattr(_ctx, "last_browser", "") or "").strip()
+    result = _navigate(url, wanted, _ctx, same_tab=True)
+    if not result["success"]:
+        return result
+    where = result["data"].get("label") or "your browser"
+    return {
+        "success": True,
+        "output": f"Playing the first result for {query} in {where}.",
+        "data": {"url": url, "video_id": video_id,
+                 "browser": result["data"].get("browser", ""),
+                 "reused": bool(result["data"].get("reused"))},
     }
 
 
@@ -361,11 +492,13 @@ def build_tools() -> list:
                 "Knows common sites by name (youtube, gmail, whatsapp, github, "
                 "netflix, spotify, google drive, chatgpt, maps, amazon…) and "
                 "accepts a URL or domain too. Use 'query' to run a search on the "
-                "site (e.g. site='youtube', query='lo-fi beats'). Leave 'browser' "
-                "empty to reuse the browser already used this session (falling "
-                "back to the default browser). If the named browser is not "
-                "installed the result lists the browsers that are: ask the user "
-                "which one to use, then call again with that browser."
+                "site (e.g. site='youtube', query='lo-fi beats'); a follow-up "
+                "search reuses the tab already open instead of adding a new one. "
+                "Leave 'browser' empty to reuse the browser already used this "
+                "session (falling back to the default browser). If the named "
+                "browser is not installed the result lists the browsers that "
+                "are: ask the user which one to use, then call again with that "
+                "browser."
             ),
             parameters={
                 "type": "object",
@@ -380,6 +513,29 @@ def build_tools() -> list:
                 "required": ["site"],
             },
             handler=_open_website,
+        ),
+        Tool(
+            name="play_youtube",
+            description=(
+                "Search YouTube and play the first result. Use this for "
+                "'play christmas songs on YouTube', 'play the first song there', "
+                "'put on some lo-fi music' — anything that should start a video. "
+                "It finds the first search result, opens its watch page with "
+                "autoplay, and reuses the browser/tab already open when there is "
+                "one. Do not use it for local files (use open_path) or for "
+                "pausing/resuming media (use media_control)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string",
+                              "description": "Song, artist, or video to search for"},
+                    "browser": {"type": "string",
+                                "description": "Browser name; empty = the one used this session"},
+                },
+                "required": ["query"],
+            },
+            handler=_play_youtube,
         ),
         Tool(
             name="open_url",

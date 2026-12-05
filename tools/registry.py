@@ -62,6 +62,8 @@ _TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
                      "browsers", "browse", "url", "link", "internet", "online",
                      "search", "google", "youtube", "gmail", "github",
                      "whatsapp", "netflix", "spotify", "chatgpt", "open"),
+    "play_youtube": ("play", "youtube", "song", "songs", "music", "track",
+                     "tracks", "video", "videos", "watch", "first", "listen"),
     "create_note": ("note", "notes", "jot", "memo"),
     "update_note": ("note", "notes", "update", "edit"),
     "delete_note": ("note", "notes", "delete", "remove", "erase"),

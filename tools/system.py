@@ -18,6 +18,7 @@ _VK = {
     "backspace": 0x08, "delete": 0x2E, "home": 0x24, "end": 0x23,
     "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
     "pageup": 0x21, "pagedown": 0x22,
+    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B,
 }
 
 _INPUT_KEYBOARD = 1
@@ -85,6 +86,29 @@ def _send_inputs(inputs: list[_INPUT]) -> None:
 
 def _send_key(vk: int) -> None:
     _send_inputs([_key_input(vk, 0, 0), _key_input(vk, 0, _KEYEVENTF_KEYUP)])
+    time.sleep(0.03)
+
+
+def _send_hotkey(keys: list[str]) -> None:
+    """Press a key combination, e.g. ``["ctrl", "l"]`` for the address bar.
+
+    Modifiers are held down in order and released in reverse, which is what
+    apps expect (Ctrl down -> L -> L up -> Ctrl up).
+    """
+    vks: list[int] = []
+    for key in keys:
+        name = str(key or "").strip().lower()
+        vk = _VK.get(name)
+        if vk is None and len(name) == 1:
+            vk = ord(name.upper())
+        if vk is None:
+            raise ValueError(f"Unknown key: {key}")
+        vks.append(vk)
+    if not vks:
+        return
+    events = [_key_input(vk, 0, 0) for vk in vks]
+    events += [_key_input(vk, 0, _KEYEVENTF_KEYUP) for vk in reversed(vks)]
+    _send_inputs(events)
     time.sleep(0.03)
 
 

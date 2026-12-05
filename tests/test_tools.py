@@ -485,6 +485,7 @@ def test_schemas_for_selects_new_tools():
     assert "type_into_window" in names("type hello in notepad")
     assert "search_files" in names("do I have the harry potter movie downloaded")
     assert "open_path" in names("play the movie")
+    assert "play_youtube" in names("play the first song there")
 
 
 def test_new_tool_schemas_are_valid():
@@ -493,6 +494,7 @@ def test_new_tool_schemas_are_valid():
 
     samples = {
         "open_website": {"site": "youtube"},
+        "play_youtube": {"query": "christmas songs"},
         "window_action": {"action": "minimize"},
         "open_path": {"path": "C:\\movie.mp4"},
         "type_into_window": {"text": "hi"},
@@ -526,6 +528,7 @@ def test_open_website_reuses_browser_used_this_session(monkeypatch):
     )
     launched = []
     monkeypatch.setattr(browser, "_launch", lambda exe, url: launched.append((exe, url)))
+    monkeypatch.setattr(browser, "_navigate_open_window", lambda key, url: False)
     opened = []
     monkeypatch.setattr(browser.webbrowser, "open", opened.append)
 
@@ -540,3 +543,86 @@ def test_open_website_reuses_browser_used_this_session(monkeypatch):
         "https://www.youtube.com/results?search_query=marjava+song",
     )
     assert "Chrome" in result["output"]
+
+
+def test_open_website_search_navigates_the_open_tab(monkeypatch):
+    import tools.browser as browser
+
+    monkeypatch.setattr(
+        browser, "installed_browsers",
+        lambda refresh=False: [browser.Browser("chrome", "Chrome", r"C:\chrome.exe")],
+    )
+    launched = []
+    monkeypatch.setattr(browser, "_launch", lambda exe, url: launched.append((exe, url)))
+    navigated = []
+    monkeypatch.setattr(
+        browser, "_navigate_open_window",
+        lambda key, url: navigated.append((key, url)) or True,
+    )
+
+    result = browser._open_website("youtube", "chrome", "christmas song", None)
+
+    assert result["success"] is True
+    assert launched == []  # no new tab/window
+    assert navigated == [
+        ("chrome", "https://www.youtube.com/results?search_query=christmas+song"),
+    ]
+    assert result["data"]["reused"] is True
+    assert "same tab" in result["output"]
+
+
+def test_play_youtube_plays_first_result_in_open_tab(monkeypatch):
+    import tools.browser as browser
+    from tools.registry import ToolContext
+
+    monkeypatch.setattr(browser, "_youtube_first_video", lambda query: "W_QigU6t9U0")
+    monkeypatch.setattr(
+        browser, "installed_browsers",
+        lambda refresh=False: [browser.Browser("chrome", "Chrome", r"C:\chrome.exe")],
+    )
+    launched = []
+    monkeypatch.setattr(browser, "_launch", lambda exe, url: launched.append((exe, url)))
+    navigated = []
+    monkeypatch.setattr(
+        browser, "_navigate_open_window",
+        lambda key, url: navigated.append((key, url)) or True,
+    )
+
+    ctx = ToolContext()
+    ctx.last_browser = "chrome"
+    result = browser._play_youtube("christmas song", "", ctx)
+
+    assert result["success"] is True
+    assert result["data"]["video_id"] == "W_QigU6t9U0"
+    assert launched == []
+    assert navigated == [
+        ("chrome", "https://www.youtube.com/watch?v=W_QigU6t9U0&autoplay=1"),
+    ]
+    assert "Playing the first result" in result["output"]
+
+
+def test_play_youtube_reports_when_nothing_is_found(monkeypatch):
+    import tools.browser as browser
+
+    monkeypatch.setattr(browser, "_youtube_first_video", lambda query: None)
+    result = browser._play_youtube("asdkjhasd nonsense", "", None)
+    assert result["success"] is False
+    assert "couldn't find" in result["output"]
+
+
+def test_send_hotkey_holds_modifier_and_releases_in_reverse(monkeypatch):
+    import tools.system as system
+
+    events = []
+    monkeypatch.setattr(system, "_key_input", lambda vk, scan, flags: (vk, flags))
+    monkeypatch.setattr(system, "_send_inputs", lambda batch: events.extend(batch))
+    monkeypatch.setattr(system.time, "sleep", lambda _s: None)
+
+    system._send_hotkey(["ctrl", "l"])
+
+    assert events == [
+        (0x11, 0),
+        (ord("L"), 0),
+        (ord("L"), system._KEYEVENTF_KEYUP),
+        (0x11, system._KEYEVENTF_KEYUP),
+    ]
