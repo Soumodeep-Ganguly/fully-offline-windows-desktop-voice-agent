@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+    QListWidgetItem, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -243,6 +243,25 @@ class SettingsDialog(QDialog):
             combo.addItem(current)
             combo.setCurrentText(current)
 
+    @staticmethod
+    def _slider_row(value: int, minimum: int, maximum: int, fmt):
+        """A horizontal slider plus a live value readout."""
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(minimum, maximum)
+        slider.setSingleStep(5)
+        slider.setPageStep(10)
+        slider.setValue(max(minimum, min(maximum, value)))
+        label = QLabel(fmt(slider.value()))
+        label.setMinimumWidth(46)
+        label.setStyleSheet("color: #94a3b8;")
+        slider.valueChanged.connect(lambda v: label.setText(fmt(v)))
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(slider, 1)
+        layout.addWidget(label)
+        return row, slider, label
+
     def _build_character(self) -> None:
         from ui.character_widget import CHARACTER_PRESETS, render_preview
 
@@ -286,11 +305,20 @@ class SettingsDialog(QDialog):
         self.chk_char_enabled.setChecked(bool(s.get("character.enabled", True)))
         form.addRow("Show character", self.chk_char_enabled)
 
-        self.spin_char_scale = QDoubleSpinBox()
-        self.spin_char_scale.setRange(0.5, 2.0)
-        self.spin_char_scale.setSingleStep(0.1)
-        self.spin_char_scale.setValue(float(s.get("character.scale", 1.0)))
-        form.addRow("Size", self.spin_char_scale)
+        # Sliders (not spin boxes) so size and lip sync can be dialed in by
+        # eye while the character is visible next to the dialog.
+        scale_row, self.sld_char_scale, self.lbl_char_scale = self._slider_row(
+            int(round(float(s.get("character.scale", 1.0)) * 100)), 50, 200,
+            lambda v: f"{v / 100:.2f}×")
+        form.addRow("Avatar size", scale_row)
+
+        lip_row, self.sld_lip_sync, self.lbl_lip_sync = self._slider_row(
+            int(round(float(s.get("character.lip_sync_gain", 1.0)) * 100)),
+            50, 250, lambda v: f"{v / 100:.2f}×")
+        self.sld_lip_sync.setToolTip(
+            "How far the mouth opens for the voice. Raise it if the lips "
+            "barely move; lower it if the mouth flaps too wide.")
+        form.addRow("Lip-sync sensitivity", lip_row)
         row.addLayout(form)
 
         # Live thumbnail of the selected character.
@@ -303,9 +331,11 @@ class SettingsDialog(QDialog):
 
         hint = QLabel("The character reacts to the agent: it listens while "
                       "blue, thinks while purple, speaks (with lip sync) "
-                      "while green. Live2D mode renders a real Cubism model "
-                      "(moc3) with motions and lip sync; it falls back to "
-                      "the built-in character when no model is available.")
+                      "while green, follows your cursor with its eyes, dances "
+                      "a little when music is playing and slumps onto the "
+                      "island when left alone. Live2D mode renders a real "
+                      "Cubism model (moc3); it falls back to the built-in "
+                      "character when no model is available.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #94a3b8;")
         layout.addWidget(hint)
@@ -1011,7 +1041,8 @@ class SettingsDialog(QDialog):
                 "live2d_model": self.cmb_l2d_model.currentData() or "",
                 "preset": self.cmb_character.currentData() or "luna",
                 "enabled": self.chk_char_enabled.isChecked(),
-                "scale": round(self.spin_char_scale.value(), 2),
+                "scale": round(self.sld_char_scale.value() / 100.0, 2),
+                "lip_sync_gain": round(self.sld_lip_sync.value() / 100.0, 2),
             },
             "voice_input": {
                 "microphone": self.cmb_mic.currentText() if self.cmb_mic.currentText() != "Default" else None,

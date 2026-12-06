@@ -177,8 +177,10 @@ def test_settings_dialog_saves_character_choice(qapp, tmp_path):
     dlg = SettingsDialog(settings)
     idx = dlg.cmb_character.findData("mikan")
     dlg.cmb_character.setCurrentIndex(idx)
-    dlg.spin_char_scale.setValue(1.5)
+    dlg.sld_char_scale.setValue(150)          # slider is in whole percent
+    dlg.sld_lip_sync.setValue(175)
     dlg._save()
     saved = Settings(path=tmp_path / "config.json")
     assert saved.get("character.preset") == "mikan"
     assert saved.get("character.scale") == 1.5
+    assert saved.get("character.lip_sync_gain") == 1.75

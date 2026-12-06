@@ -22,7 +22,10 @@ import math
 import random
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen, QImage
+from PySide6.QtGui import (
+    QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen,
+    QRadialGradient, QTransform,
+)
 from PySide6.QtWidgets import QWidget
 
 CHAR_W = 140
@@ -39,13 +42,13 @@ def smooth_level(current: float, target: float,
 
 # Hand positions per state, normalized to the widget rect (x, y).
 HAND_POSES = {
-    "IDLE": ((0.25, 0.66), (0.75, 0.66)),
-    "LISTENING": ((0.25, 0.66), (0.72, 0.36)),      # right hand cupped to ear
-    "TRANSCRIBING": ((0.26, 0.67), (0.70, 0.38)),
-    "THINKING": ((0.27, 0.68), (0.58, 0.42)),       # finger to chin
-    "EXECUTING_TOOL": ((0.34, 0.56), (0.66, 0.56)), # hands forward, busy
-    "SPEAKING": ((0.20, 0.60), (0.80, 0.60)),       # expressive, open
-    "ERROR": ((0.22, 0.48), (0.78, 0.48)),          # hands raised, worried
+    "IDLE": ((0.245, 0.825), (0.755, 0.825)),       # hands resting by the skirt
+    "LISTENING": ((0.245, 0.835), (0.815, 0.325)),  # right hand up to the ear
+    "TRANSCRIBING": ((0.245, 0.835), (0.795, 0.365)),
+    "THINKING": ((0.225, 0.845), (0.545, 0.430)),   # finger to the chin
+    "EXECUTING_TOOL": ((0.295, 0.700), (0.705, 0.700)),  # hands forward
+    "SPEAKING": ((0.235, 0.760), (0.765, 0.760)),   # expressive, open
+    "ERROR": ((0.265, 0.505), (0.735, 0.505)),      # hands raised, worried
 }
 
 # --------------------------------------------------------------- emotions
@@ -81,8 +84,9 @@ def emotion_for_text(text: str) -> str:
 # ------------------------------------------------------------- character
 #                                                    presets (the waifus)
 
-SKIN = "#f5d9c8"
-SKIN_SHADE = "#eac4b0"
+SKIN = "#ffe2d0"
+SKIN_SHADE = "#f1bca8"
+SKIN_DEEP = "#c78a7c"
 
 CHARACTER_PRESETS: dict[str, dict] = {
     "luna": {
@@ -146,6 +150,8 @@ class CharacterAnimator:
         self._gaze_target = (0.0, 0.0)
         self.gaze_xy = (0.0, 0.0)          # eased cursor gaze
         self._tilt = 0.0                   # eased head tilt, degrees
+        # Multiplier on the mouth opening; the Settings slider writes this.
+        self.lip_sync_gain = 1.0
 
     # ------------------------------------------------------------- inputs
 
@@ -161,7 +167,8 @@ class CharacterAnimator:
         """Raw RMS from the TTS speaker (roughly 0..1)."""
         if self.state != "SPEAKING":
             return
-        self._mouth_target = max(0.0, min(1.0, float(level) * 4.0))
+        self._mouth_target = max(
+            0.0, min(1.0, float(level) * 4.0 * self.lip_sync_gain))
 
     def set_emotion(self, emotion: str, seconds: float = 7.0) -> bool:
         """Show an emotion for ``seconds``, then drift back to neutral."""
@@ -267,11 +274,12 @@ class CharacterAnimator:
     def mouth_curve(self) -> float:
         """-1 (frown) .. +1 (big smile) for the closed-mouth shape."""
         weight = self._emotion_w
-        curve = 0.15
+        # a resting smile reads far friendlier than a flat line
+        curve = 0.28
         if self.emotion == "happy":
-            curve = 0.15 + 0.85 * weight
+            curve = 0.28 + 0.72 * weight
         elif self.emotion == "sad":
-            curve = 0.15 - 1.0 * weight
+            curve = 0.28 - 1.1 * weight
         elif self.emotion == "surprised":
             curve = 0.35 * weight
         elif self.emotion == "curious":
@@ -350,469 +358,1027 @@ class CharacterAnimator:
 
 
 # ---------------------------------------------------------------- painting
+# Anime-bust brushwork, authored in a 140x200 unit space and multiplied by
+# ``s`` so one design survives every scale. Everything is layered back to
+# front: back hair -> tails -> body and arms -> neck -> head group (face,
+# expression, side locks, fringe, ahoge, ribbons). Nothing is outlined in
+# black: hair and skin are inked with deep tints of their own colour, which is
+# what separates an illustration from a flat cartoon sticker.
 
-OUTLINE = QColor(40, 30, 60, 110)
+LASH_DARK = "#241a2e"
 
-
-def _hair_back_path(style: str, head: QPointF, head_r: float,
-                    h: float, s: float) -> QPainterPath:
-    """Back-of-the-hair silhouette per hairstyle."""
-    back = QPainterPath()
-    back.addEllipse(head, head_r * 1.14, head_r * 1.08)
-    if style == "long":
-        back.addRoundedRect(QRectF(head.x() - head_r * 1.02,
-                                   head.y(), head_r * 2.04, head_r * 2.1),
-                            head_r * 0.55, head_r * 0.55)
-    elif style == "bob":
-        back.addRoundedRect(QRectF(head.x() - head_r * 0.98,
-                                   head.y() - head_r * 0.1,
-                                   head_r * 1.96, head_r * 1.15),
-                            head_r * 0.45, head_r * 0.45)
-    else:  # twin_tails / ponytail keep the classic shoulder drape
-        back.addRoundedRect(QRectF(head.x() - head_r * 0.95,
-                                   head.y(), head_r * 1.9, head_r * 1.7),
-                            head_r * 0.5, head_r * 0.5)
-    return back
+# The fringe's lower edge as (x, y) points in head radii. Shallow, uneven
+# notches: deep zig-zags read as crystal shards, not as hair.
+_FRINGE_EDGE = (
+    (-1.10, 0.10), (-0.94, -0.28), (-0.72, -0.44), (-0.50, -0.22),
+    (-0.24, -0.46), (0.02, -0.24), (0.26, -0.48), (0.50, -0.24),
+    (0.72, -0.46), (0.94, -0.26), (1.10, 0.08),
+)
 
 
-def _draw_side_tails(painter: QPainter, style: str, preset: dict,
-                     head: QPointF, head_r: float, s: float,
-                     sway: float, breath: float) -> None:
-    """Twin tails (both sides) or a single side ponytail, drawn behind
-    everything; they swing with the sway."""
-    sides = (-1.0, 1.0) if style == "twin_tails" else (1.0,)
-    length = head_r * (1.55 if style == "twin_tails" else 2.1)
-    width = head_r * (0.40 if style == "twin_tails" else 0.52)
-    for side in sides:
-        anchor = QPointF(head.x() + side * head_r * 0.92,
-                         head.y() - head_r * 0.12)
-        painter.save()
-        painter.translate(anchor)
-        painter.rotate(side * (sway * 6.0 + breath * 2.0))
-        grad = QLinearGradient(0, 0, 0, length)
-        grad.setColorAt(0.0, QColor(preset["hair_light"]))
-        grad.setColorAt(1.0, QColor(preset["hair_dark"]))
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(-width / 2, 0.0, width, length),
-                            width / 2, width / 2)
-        painter.fillPath(path, QBrush(grad))
-        # tie ribbon
-        ribbon = QColor(preset["dress_bot"]).lighter(130)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(ribbon)
-        painter.drawEllipse(QPointF(0, head_r * 0.04),
-                            width * 0.32, width * 0.22)
-        painter.restore()
+def _qc(value, alpha=255):
+    """Hex/named colour -> QColor with an alpha applied (clamped)."""
+    color = QColor(value)
+    color.setAlpha(max(0, min(255, int(alpha))))
+    return color
 
 
-def _draw_dress(painter: QPainter, preset: dict, cx: float,
-                body_top: float, body_h: float,
-                half_top: float, half_bot: float, s: float) -> None:
-    grad = QLinearGradient(cx, body_top, cx, body_top + body_h)
-    grad.setColorAt(0.0, QColor(preset["dress_top"]))
-    grad.setColorAt(1.0, QColor(preset["dress_bot"]))
-    dress = QPainterPath()
-    dress.moveTo(cx - half_top, body_top)
-    dress.lineTo(cx + half_top, body_top)
-    dress.quadTo(cx + half_bot + 6.0 * s, body_top + body_h * 0.65,
-                 cx + half_bot, body_top + body_h)
-    dress.lineTo(cx - half_bot, body_top + body_h)
-    dress.quadTo(cx - half_bot - 6.0 * s, body_top + body_h * 0.65,
-                 cx - half_top, body_top)
-    dress.closeSubpath()
-    painter.fillPath(dress, QBrush(grad))
-    # drawPath() fills with the *current* brush — clear it or the outline
-    # pass would repaint the dress in whatever colour was set last.
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.setPen(QPen(OUTLINE, 1.2))
-    painter.drawPath(dress)
-    # frill hem: a row of scallops along the bottom edge
-    hem_y = body_top + body_h - 2.0 * s
-    n = 6
-    step = (half_bot * 2) / n
-    frill = QColor(preset["dress_bot"]).lighter(150)
-    frill.setAlpha(200)
+def _mix(a, b, t):
+    """Linear colour blend; ``t`` 0 returns a, 1 returns b."""
+    ca, cb = QColor(a), QColor(b)
+    return QColor(
+        int(ca.red() + (cb.red() - ca.red()) * t),
+        int(ca.green() + (cb.green() - ca.green()) * t),
+        int(ca.blue() + (cb.blue() - ca.blue()) * t),
+    )
+
+
+def _hair_line(preset):
+    """Ink for the hair: the hair's own dark tone pushed down, not black."""
+    return _mix(preset["hair_dark"], "#140f1c", 0.45)
+
+
+# ------------------------------------------------------------------ shapes
+
+def _face_path(cx, cy, rx, ry):
+    """Anime face: high cheekbones tapering to a small chin, round cranium."""
+    face = QPainterPath()
+    face.moveTo(cx - rx * 0.94, cy - ry * 0.18)
+    face.cubicTo(cx - rx * 0.96, cy - ry * 0.66,
+                 cx - rx * 0.60, cy - ry * 0.97,
+                 cx, cy - ry * 0.97)
+    face.cubicTo(cx + rx * 0.60, cy - ry * 0.97,
+                 cx + rx * 0.96, cy - ry * 0.66,
+                 cx + rx * 0.94, cy - ry * 0.18)
+    face.cubicTo(cx + rx * 0.92, cy + ry * 0.22,
+                 cx + rx * 0.64, cy + ry * 0.56,
+                 cx + rx * 0.28, cy + ry * 0.80)
+    face.cubicTo(cx + rx * 0.12, cy + ry * 0.93,
+                 cx - rx * 0.12, cy + ry * 0.93,
+                 cx - rx * 0.28, cy + ry * 0.80)
+    face.cubicTo(cx - rx * 0.64, cy + ry * 0.56,
+                 cx - rx * 0.92, cy + ry * 0.22,
+                 cx - rx * 0.94, cy - ry * 0.18)
+    face.closeSubpath()
+    return face
+
+
+def _fringe_path(cx, hy, rx, ry):
+    """One smooth sweep of hair across the forehead, shallow-notched along
+    its lower edge and closing over the crown."""
+    path = QPainterPath()
+    x0, y0 = _FRINGE_EDGE[0]
+    path.moveTo(cx + x0 * rx, hy + y0 * ry)
+    prev_x, prev_y = x0, y0
+    for x, y in _FRINGE_EDGE[1:]:
+        path.quadTo(cx + (prev_x + x) * 0.5 * rx, hy + (y - 0.07) * ry,
+                    cx + x * rx, hy + y * ry)
+        prev_x, prev_y = x, y
+    path.cubicTo(cx + 1.12 * rx, hy - 0.74 * ry,
+                 cx + 0.78 * rx, hy - 1.10 * ry,
+                 cx, hy - 1.10 * ry)
+    path.cubicTo(cx - 0.78 * rx, hy - 1.10 * ry,
+                 cx - 1.12 * rx, hy - 0.74 * ry,
+                 cx + x0 * rx, hy + y0 * ry)
+    path.closeSubpath()
+    return path
+
+
+def _lock_path(root, tip, width_root, width_tip, bulge):
+    """A tapered hair lock between two points, bulging sideways."""
+    dx, dy = tip.x() - root.x(), tip.y() - root.y()
+    length = math.hypot(dx, dy) or 1.0
+    angle = math.degrees(math.atan2(dy, dx)) - 90.0
+    path = QPainterPath()
+    path.moveTo(-width_root * 0.5, 0.0)
+    path.cubicTo(-width_root * 0.44 + bulge, length * 0.30,
+                 -width_tip * 0.52 + bulge * 0.75, length * 0.74,
+                 0.0, length)
+    path.cubicTo(width_tip * 0.52 + bulge * 0.75, length * 0.74,
+                 width_root * 0.44 + bulge, length * 0.30,
+                 width_root * 0.5, 0.0)
+    path.closeSubpath()
+    return path, angle, length
+
+
+def _hair_lock(painter, root, tip, width_root, width_tip, bulge,
+               top, bottom, s, ink=None, highlight=True):
+    """Draw one tapered lock with its own shading and highlight streak."""
+    path, angle, length = _lock_path(root, tip, width_root, width_tip, bulge)
+    painter.save()
+    painter.translate(root)
+    painter.rotate(angle)
+    grad = QLinearGradient(-width_root * 0.5, 0.0, width_root * 0.5, length)
+    grad.setColorAt(0.0, QColor(top))
+    grad.setColorAt(0.60, _mix(top, bottom, 0.45))
+    grad.setColorAt(1.0, QColor(bottom))
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(frill)
-    for i in range(n):
-        fx = cx - half_bot + step * (i + 0.5)
-        painter.drawEllipse(QPointF(fx, hem_y), step * 0.55, 3.2 * s)
-
-
-def _draw_eye(painter: QPainter, ex: float, ey: float,
-              rx: float, ry: float, eye_color: str,
-              openness: float, look_x: float, side: float,
-              s: float, lash_color: str, happy: bool = False) -> None:
-    """One large anime eye: gradient iris, pupil, dual highlights,
-    lash line with outer spike, and a soft lower lid.
-
-    ``happy`` swaps in the closed "^" eye used for joy — it reads far
-    more clearly at widget size than a bigger pupil.
-    """
-    if happy and openness > 0.5:
-        pen = QPen(QColor(lash_color), 2.6 * s,
-                   Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        arc = QPainterPath()
-        arc.moveTo(ex - rx * 1.05, ey + ry * 0.30)
-        arc.quadTo(ex, ey - ry * 1.15, ex + rx * 1.05, ey + ry * 0.30)
-        painter.drawPath(arc)
-        lower = QColor(lash_color)
-        lower.setAlpha(120)
-        painter.setPen(QPen(lower, 1.1 * s, Qt.PenStyle.SolidLine,
+    painter.fillPath(path, QBrush(grad))
+    if highlight:
+        painter.setPen(QPen(_qc(QColor(top).lighter(160).name(), 90),
+                            max(0.8, 1.0 * s), Qt.PenStyle.SolidLine,
                             Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(ex - rx * 0.45, ey + ry * 0.85),
-                         QPointF(ex + rx * 0.45, ey + ry * 0.85))
-        return
-    if openness <= 0.12:
-        # closed/blinking: a gentle downward curve
-        pen = QPen(QColor(lash_color), 2.0 * s)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.drawLine(QPointF(ex - rx, ey), QPointF(ex + rx, ey))
-        return
-    # sclera hint
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        streak = QPainterPath()
+        streak.moveTo(-width_root * 0.10, length * 0.12)
+        streak.quadTo(bulge * 0.55 - width_root * 0.04, length * 0.48,
+                      bulge * 0.85 - width_tip * 0.10, length * 0.86)
+        painter.drawPath(streak)
+    if ink is not None:
+        painter.setPen(ink)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+    painter.restore()
+
+
+# --------------------------------------------------------------- hair mass
+
+def _hair_fall_bottom(style, hy, ry, h):
+    return {"long": h + ry * 0.30,
+            "twin_tails": hy + ry * 1.75,
+            "bob": hy + ry * 0.62,
+            "ponytail": hy + ry * 1.95}[style]
+
+
+def _hair_mass(style, cx, hy, rx, ry, h):
+    """Skull plus the fall of hair behind the body."""
+    bottom = _hair_fall_bottom(style, hy, ry, h)
+    mass = QPainterPath()
+    # Hair sits *around* the skull, never as a tight cap: the extra volume is
+    # what stops the head reading as a helmet.
+    mass.addEllipse(QPointF(cx, hy - ry * 0.10), rx * 1.10, ry * 1.06)
+    fall = QPainterPath()
+    fall.moveTo(cx - rx * 1.02, hy - ry * 0.34)
+    fall.cubicTo(cx - rx * 1.24, hy + (bottom - hy) * 0.30,
+                 cx - rx * 1.16, bottom - ry * 0.52,
+                 cx - rx * 0.70, bottom)
+    fall.quadTo(cx, bottom + ry * 0.16, cx + rx * 0.70, bottom)
+    fall.cubicTo(cx + rx * 1.16, bottom - ry * 0.52,
+                 cx + rx * 1.24, hy + (bottom - hy) * 0.30,
+                 cx + rx * 1.02, hy - ry * 0.34)
+    fall.closeSubpath()
+    return mass.united(fall).simplified(), bottom
+
+
+def _paint_hair_back(painter, preset, style, cx, hy, rx, ry, s, h):
+    """Skull mass plus the fall of hair behind the body."""
+    light = QColor(preset["hair_light"])
+    dark = QColor(preset["hair_dark"])
+    ink = QPen(_qc(_hair_line(preset), 185), max(0.9, 1.0 * s))
+    ink.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+
+    mass, bottom = _hair_mass(style, cx, hy, rx, ry, h)
+    grad = QLinearGradient(0.0, hy - ry * 1.10, 0.0, bottom)
+    grad.setColorAt(0.0, light.lighter(112))
+    grad.setColorAt(0.35, light)
+    grad.setColorAt(0.72, _mix(light, dark, 0.55))
+    grad.setColorAt(1.0, dark)
+    painter.fillPath(mass, QBrush(grad))
+    painter.setPen(ink)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(mass)
+
+    painter.save()
+    painter.setClipPath(mass)
+    # Volume: the sides of the fall sit in shadow, the crown catches light.
+    side_shade = QLinearGradient(cx - rx * 1.30, 0.0, cx + rx * 1.30, 0.0)
+    side_shade.setColorAt(0.0, _qc(dark.darker(160).name(), 120))
+    side_shade.setColorAt(0.26, _qc(dark.darker(160).name(), 0))
+    side_shade.setColorAt(0.74, _qc(dark.darker(160).name(), 0))
+    side_shade.setColorAt(1.0, _qc(dark.darker(160).name(), 120))
     painter.setPen(Qt.PenStyle.NoPen)
-    sclera = QColor("#ffffff")
-    sclera.setAlpha(230)
-    painter.setBrush(sclera)
-    painter.drawEllipse(QPointF(ex, ey), rx * 1.18, ry * 1.06)
-    # iris with vertical gradient (light top -> dark bottom)
-    iris_top = QColor(eye_color).lighter(135)
-    iris_bot = QColor(eye_color).darker(160)
-    g = QLinearGradient(ex, ey - ry, ex, ey + ry)
-    g.setColorAt(0.0, iris_top)
-    g.setColorAt(1.0, iris_bot)
-    painter.setBrush(QBrush(g))
-    painter.drawEllipse(QPointF(ex + look_x * rx * 0.25, ey), rx, ry)
-    # pupil
-    painter.setBrush(QColor("#1a1424"))
-    painter.drawEllipse(QPointF(ex + look_x * rx * 0.25, ey), rx * 0.42, ry * 0.46)
-    # highlights: big top-left, small bottom-right
-    painter.setBrush(QColor("#ffffff"))
-    painter.drawEllipse(QPointF(ex - rx * 0.34, ey - ry * 0.38),
-                        rx * 0.30, ry * 0.26)
-    hl2 = QColor("#ffffff")
-    hl2.setAlpha(190)
-    painter.setBrush(hl2)
-    painter.drawEllipse(QPointF(ex + rx * 0.30, ey + ry * 0.36),
-                        rx * 0.16, ry * 0.14)
-    # upper lash line with an outer spike
-    pen = QPen(QColor(lash_color), 2.4 * s)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(pen)
+    painter.setBrush(QBrush(side_shade))
+    painter.drawRect(QRectF(cx - rx * 1.4, hy - ry * 1.2,
+                            rx * 2.8, bottom - hy + ry * 2.4))
+    # strand separation
+    painter.setPen(QPen(_qc(dark.darker(125).name(), 85),
+                        max(0.7, 0.8 * s), Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap))
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    lid_y = ey - ry * 1.06
-    painter.drawLine(QPointF(ex - rx * 1.05, lid_y),
-                     QPointF(ex + rx * 1.05, lid_y))
-    spike_dir = -side   # spike flicks outward
-    painter.drawLine(QPointF(ex + spike_dir * rx * 1.0, lid_y),
-                     QPointF(ex + spike_dir * rx * 1.35, lid_y - 3.2 * s))
-    # lower lid hint
-    lower = QColor(lash_color)
-    lower.setAlpha(90)
-    pen = QPen(lower, 1.2 * s)
-    painter.setPen(pen)
-    painter.drawLine(QPointF(ex - rx * 0.7, ey + ry * 1.05),
-                     QPointF(ex + rx * 0.7, ey + ry * 1.05))
-
-
-def _paint_head(painter: QPainter, a: CharacterAnimator, preset: dict,
-                head: QPointF, head_r: float, s: float, accent: QColor,
-                style: str) -> None:
-    """Everything above the collar: hair, ears, face and expression.
-
-    Drawn in the head's own (already transformed) space so the caller can
-    tilt it around the neck in one go.
-    """
-    sway = a.sway()
-    skin = QPainterPath()
-    skin.addEllipse(head, head_r, head_r * 0.98)
-    painter.fillPath(skin, QColor(SKIN))
-    # Same trap as the dress: without NoBrush the outline pass would flood
-    # the face with the previous brush (a translucent dress tint), which is
-    # what made the character look muddy.
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.setPen(QPen(OUTLINE, 1.2))
-    painter.drawPath(skin)
-
-    # ears peeking out
-    for side in (-1.0, 1.0):
-        ear = QPainterPath()
-        ear.addEllipse(QPointF(head.x() + side * head_r * 0.97,
-                               head.y() + head_r * 0.15),
-                       4.5 * s, 6.5 * s)
-        painter.fillPath(ear, QColor(SKIN_SHADE))
-
-    # face shading on the lower cheeks
-    cheek_shade = QColor(SKIN_SHADE)
-    cheek_shade.setAlpha(90)
-    cs = QPainterPath()
-    cs.addEllipse(QPointF(head.x(), head.y() + head_r * 0.55),
-                  head_r * 0.62, head_r * 0.30)
-    painter.fillPath(cs, cheek_shade)
-
-    # ---- bangs: hair cap clipped to the head, scalloped fringe
-    painter.save()
-    clip = QPainterPath()
-    clip.addEllipse(head, head_r * 1.02, head_r * 1.0)
-    painter.setClipPath(clip)
-    cap = QPainterPath()
-    cap.addRect(QRectF(head.x() - head_r * 1.2, head.y() - head_r * 1.2,
-                       head_r * 2.4, head_r * 0.95))
-    fringe_y = head.y() - head_r * 0.25
-    painter.fillPath(cap, QColor(preset["hair_light"]))
-    for i, frac in enumerate((-0.62, -0.21, 0.21, 0.62)):
-        bump = QPainterPath()
-        bump.addEllipse(
-            QPointF(head.x() + frac * head_r,
-                    fringe_y + head_r * (0.16 if i % 2 == 0 else 0.02)),
-            head_r * 0.26, head_r * 0.26)
-        painter.fillPath(bump, QColor(preset["hair_light"]))
-    # glossy highlight band across the crown
-    shine = QColor("#ffffff")
-    shine.setAlpha(70)
-    shine_pen = QPen(shine, 2.6 * s)
-    shine_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(shine_pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    arc = QPainterPath()
-    arc.moveTo(head.x() - head_r * 0.55, head.y() - head_r * 0.72)
-    arc.quadTo(head.x(), head.y() - head_r * 0.95,
-               head.x() + head_r * 0.55, head.y() - head_r * 0.72)
-    painter.drawPath(arc)
+    for frac, drop in ((-0.92, 0.86), (-0.62, 1.0), (-0.30, 1.06),
+                       (0.02, 1.02), (0.38, 0.98), (0.70, 0.90),
+                       (0.96, 0.80)):
+        path = QPainterPath()
+        path.moveTo(cx + frac * rx * 0.42, hy - ry * 0.72)
+        path.cubicTo(cx + frac * rx * 1.02, hy + ry * 0.10,
+                     cx + frac * rx * 0.88, hy + ry * drop * 0.85,
+                     cx + frac * rx * 1.04, hy + ry * drop * 1.30)
+        painter.drawPath(path)
     painter.restore()
 
-    # ahoge (single strand on top) — sways gently
+    # sheen across the crown: the single strongest "drawn hair" cue
     painter.save()
-    painter.translate(head.x(), head.y() - head_r * 0.95)
-    painter.rotate(-sway * 10.0)
-    ahoge = QPainterPath()
-    ahoge.moveTo(0.0, 0.0)
-    ahoge.cubicTo(6.0 * s, -12.0 * s, 16.0 * s, -10.0 * s, 20.0 * s, -2.0 * s)
-    painter.setPen(QPen(QColor(preset["hair_light"]), 2.6 * s,
+    crown = QPainterPath()
+    crown.addEllipse(QPointF(cx, hy - ry * 0.34), rx * 1.00, ry * 0.72)
+    painter.setClipPath(crown)
+    sheen = QLinearGradient(0.0, hy - ry * 0.98, 0.0, hy + ry * 0.10)
+    sheen.setColorAt(0.0, _qc("#ffffff", 0))
+    sheen.setColorAt(0.42, _qc("#ffffff", 78))
+    sheen.setColorAt(0.62, _qc("#ffffff", 40))
+    sheen.setColorAt(1.0, _qc("#ffffff", 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(sheen))
+    painter.drawEllipse(QPointF(cx, hy - ry * 0.46), rx * 0.94, ry * 0.34)
+    painter.restore()
+
+
+def _paint_tails(painter, preset, style, cx, hy, rx, ry, s, sway, breath):
+    """Twin tails / side ponytail / long drape, swinging with the body."""
+    if style == "bob":
+        return
+    light = QColor(preset["hair_light"])
+    dark = QColor(preset["hair_dark"])
+    ink = QPen(_qc(_hair_line(preset), 165), max(0.8, 0.9 * s))
+    ink.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+
+    def tail(root, tip, w_root, w_tip, bulge):
+        _hair_lock(painter, root, tip, w_root, w_tip, bulge,
+                   light, dark, s, ink=ink)
+
+    if style == "twin_tails":
+        for side in (-1.0, 1.0):
+            root = QPointF(cx + side * rx * 0.92, hy - ry * 0.30)
+            tip = QPointF(cx + side * (rx * 1.44 + sway * 2.4 * s),
+                          hy + ry * (2.02 + breath * 0.02))
+            tail(root, tip, rx * 0.72, rx * 0.14,
+                 side * (9.0 * s + sway * 3.4 * s))
+            # inner lock gives the tail body instead of one flat blade
+            inner_root = QPointF(cx + side * rx * 1.08, hy - ry * 0.02)
+            inner_tip = QPointF(cx + side * (rx * 1.20 + sway * 2.6 * s),
+                                hy + ry * 1.66)
+            tail(inner_root, inner_tip, rx * 0.40, rx * 0.09,
+                 side * (14.0 * s + sway * 3.6 * s))
+    elif style == "ponytail":
+        root = QPointF(cx + rx * 0.94, hy - ry * 0.62)
+        tip = QPointF(cx + (rx * 1.46 + sway * 3.0 * s),
+                      hy + ry * (2.10 + breath * 0.03))
+        tail(root, tip, rx * 0.66, rx * 0.18, 16.0 * s + sway * 4.0 * s)
+    else:  # long
+        for side in (-1.0, 1.0):
+            root = QPointF(cx + side * rx * 0.98, hy + ry * 0.08)
+            tip = QPointF(cx + side * (rx * 1.22 + sway * 2.0 * s),
+                          hy + ry * (1.80 + breath * 0.02))
+            tail(root, tip, rx * 0.50, rx * 0.14, side * (5.0 * s + sway * 2.5 * s))
+
+
+# -------------------------------------------------------------- expression
+
+def _eye_shape(hw, hh, side):
+    """Almond eye: inner corner low, outer corner lifted and pointed."""
+    inner = -side * hw * 0.98
+    outer = side * hw * 1.06
+    shape = QPainterPath()
+    shape.moveTo(inner, hh * 0.14)
+    shape.cubicTo(-side * hw * 0.74, -hh * 1.16,
+                  side * hw * 0.52, -hh * 1.20,
+                  outer, -hh * 0.52)
+    shape.cubicTo(side * hw * 0.80, hh * 0.62,
+                  -side * hw * 0.40, hh * 0.98,
+                  inner, hh * 0.14)
+    shape.closeSubpath()
+    return shape
+
+
+def _draw_eye(painter, ex, ey, hw, hh, eye_color, look_x, look_y,
+              openness, side, s, lash, happy=False, sleepy=0.0):
+    """One large anime eye with a layered iris and a heavy lash line."""
+    painter.save()
+    painter.translate(ex, ey)
+    blink = max(0.05, min(1.0, openness)) * (1.0 - 0.22 * sleepy)
+    painter.scale(1.0, blink)
+    no_pen = Qt.PenStyle.NoPen
+    no_brush = Qt.BrushStyle.NoBrush
+
+    if happy:
+        # "^^" eyes: the clearest joy cue at widget size
+        pen = QPen(QColor(lash), max(2.4, 3.0 * s), Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(no_brush)
+        arc = QPainterPath()
+        arc.moveTo(-hw * 1.02, hh * 0.40)
+        arc.quadTo(0.0, -hh * 1.30, hw * 1.02, hh * 0.40)
+        painter.drawPath(arc)
+        painter.restore()
+        return
+
+    shape = _eye_shape(hw, hh, side)
+    base = QColor(eye_color)
+
+    # ---- sclera + iris, clipped to the eye opening
+    painter.save()
+    painter.setClipPath(shape)
+    sclera = QLinearGradient(0.0, -hh, 0.0, hh)
+    sclera.setColorAt(0.0, _qc("#b9a6bb", 245))     # lid shadow
+    sclera.setColorAt(0.35, QColor("#fbf5f8"))
+    sclera.setColorAt(1.0, QColor("#f0e6ec"))
+    painter.setPen(no_pen)
+    painter.setBrush(QBrush(sclera))
+    painter.drawPath(shape)
+
+    ix = look_x * hw * 0.24
+    iy = -hh * 0.04 + look_y * hh * 0.14
+    ir_w = min(hw * 1.02, hh * 1.30)
+    ir_h = ir_w * 1.02
+
+    # iris body: dark at the top, lit from below — the anime "inner glow"
+    iris = QLinearGradient(0.0, iy - ir_h, 0.0, iy + ir_h)
+    iris.setColorAt(0.0, base.darker(215))
+    iris.setColorAt(0.30, base.darker(135))
+    iris.setColorAt(0.62, base)
+    iris.setColorAt(1.0, base.lighter(175))
+    painter.setBrush(QBrush(iris))
+    painter.setPen(no_pen)
+    painter.drawEllipse(QPointF(ix, iy), ir_w, ir_h)
+
+    # limbal ring without a painted outline: a soft radial darkening
+    ring = QRadialGradient(QPointF(ix, iy), ir_w * 1.02)
+    ring.setColorAt(0.0, _qc(base.darker(220).name(), 0))
+    ring.setColorAt(0.72, _qc(base.darker(220).name(), 0))
+    ring.setColorAt(0.94, _qc(base.darker(220).name(), 120))
+    ring.setColorAt(1.0, _qc(base.darker(240).name(), 165))
+    painter.setBrush(QBrush(ring))
+    painter.drawEllipse(QPointF(ix, iy), ir_w, ir_h)
+
+    # pupil, soft-edged
+    pupil = QRadialGradient(QPointF(ix, iy - ir_h * 0.04), ir_w * 0.56)
+    pupil.setColorAt(0.0, QColor("#160f1e"))
+    pupil.setColorAt(0.70, QColor("#160f1e"))
+    pupil.setColorAt(1.0, _qc("#160f1e", 0))
+    painter.setBrush(QBrush(pupil))
+    painter.drawEllipse(QPointF(ix, iy - ir_h * 0.02),
+                        ir_w * 0.52, ir_h * 0.54)
+
+    # glow pooled at the bottom of the iris
+    halo = QRadialGradient(QPointF(ix, iy + ir_h * 0.46), ir_w * 0.80)
+    halo.setColorAt(0.0, _qc(base.lighter(210).name(), 170))
+    halo.setColorAt(1.0, _qc(base.lighter(210).name(), 0))
+    painter.setBrush(QBrush(halo))
+    painter.drawEllipse(QPointF(ix, iy + ir_h * 0.46), ir_w * 0.82, ir_h * 0.60)
+
+    # highlights
+    painter.setBrush(_qc("#ffffff", 245))
+    painter.drawEllipse(QPointF(ix - ir_w * 0.36, iy - ir_h * 0.40),
+                        ir_w * 0.30, ir_h * 0.26)
+    painter.setBrush(_qc("#ffffff", 190))
+    painter.drawEllipse(QPointF(ix + ir_w * 0.40, iy + ir_h * 0.42),
+                        ir_w * 0.14, ir_h * 0.11)
+    painter.setBrush(_qc("#ffffff", 110))
+    painter.drawEllipse(QPointF(ix + ir_w * 0.14, iy - ir_h * 0.68),
+                        ir_w * 0.09, ir_h * 0.06)
+
+    # lid shadow across the top of the eyeball
+    lid = QLinearGradient(0.0, -hh * 1.10, 0.0, -hh * 0.10)
+    lid.setColorAt(0.0, _qc(lash, 120))
+    lid.setColorAt(1.0, _qc(lash, 0))
+    painter.setBrush(QBrush(lid))
+    painter.drawRect(QRectF(-hw * 1.2, -hh * 1.2, hw * 2.4, hh * 1.2))
+
+    # warm shadow in the inner corner
+    corner = QRadialGradient(QPointF(-side * hw * 0.95, hh * 0.10),
+                             hw * 0.52)
+    corner.setColorAt(0.0, _qc("#bf7f8c", 125))
+    corner.setColorAt(1.0, _qc("#bf7f8c", 0))
+    painter.setBrush(QBrush(corner))
+    painter.drawEllipse(QPointF(-side * hw * 0.95, hh * 0.10),
+                        hw * 0.52, hh * 0.52)
+
+    # lower lid line, inside the clip so it never leaks onto the cheek
+    painter.setPen(QPen(_qc(lash, 105), max(0.7, 0.8 * s),
                         Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.drawPath(ahoge)
+    lid_line = QPainterPath()
+    lid_line.moveTo(-side * hw * 0.42, hh * 1.00)
+    lid_line.quadTo(0.0, hh * 1.08, side * hw * 0.92, hh * 0.50)
+    painter.drawPath(lid_line)
     painter.restore()
 
-    # ribbons where the tails attach
-    if style in ("twin_tails", "ponytail"):
-        sides = (-1.0, 1.0) if style == "twin_tails" else (1.0,)
-        for side in sides:
-            ax = head.x() + side * head_r * 0.88
-            ay = head.y() - head_r * 0.12
-            for dy in (-1.0, 1.0):
-                tri = QPainterPath()
-                tri.moveTo(ax, ay)
-                tri.lineTo(ax + side * 8.0 * s, ay + dy * 5.0 * s)
-                tri.lineTo(ax + side * 3.0 * s, ay + dy * 2.0 * s)
-                tri.closeSubpath()
-                painter.fillPath(tri, accent)
-            center = QPainterPath()
-            center.addEllipse(QPointF(ax, ay), 3.0 * s, 3.0 * s)
-            painter.fillPath(center, accent.lighter(130))
+    # ---- upper lash: a tapered band that flicks past the outer corner
+    lash_band = QPainterPath()
+    lash_band.moveTo(-side * hw * 1.00, hh * 0.10)
+    lash_band.cubicTo(-side * hw * 0.72, -hh * 1.34,
+                      side * hw * 0.50, -hh * 1.30,
+                      side * hw * 1.18, -hh * 0.50)
+    lash_band.cubicTo(side * hw * 0.70, -hh * 0.96,
+                      -side * hw * 0.36, -hh * 1.04,
+                      -side * hw * 1.00, hh * 0.10)
+    lash_band.closeSubpath()
+    painter.setPen(no_pen)
+    painter.fillPath(lash_band, QColor(lash))
+    flick = QPainterPath()
+    flick.moveTo(side * hw * 1.00, -hh * 0.58)
+    flick.lineTo(side * hw * 1.42, -hh * 0.98)
+    flick.lineTo(side * hw * 0.90, -hh * 0.25)
+    flick.closeSubpath()
+    painter.fillPath(flick, QColor(lash))
+    for ox, oy, tx, ty in ((0.98, -0.28, 1.20, -0.52),
+                           (0.92, -0.04, 1.14, -0.20),
+                           (0.80, 0.16, 0.98, 0.08)):
+        spike = QPainterPath()
+        spike.moveTo(side * hw * ox, hh * oy)
+        spike.lineTo(side * hw * tx, hh * ty)
+        spike.lineTo(side * hw * (ox - 0.12), hh * (oy + 0.14))
+        spike.closeSubpath()
+        painter.fillPath(spike, QColor(lash))
 
-    # ---- face
-    look_x, look_y = a.look()
-    openness = a.eye_open()
+    # crease above the lid, thin and faint
+    painter.setPen(QPen(_qc(lash, 62), max(0.8, 0.9 * s),
+                        Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    crease = QPainterPath()
+    crease.moveTo(-side * hw * 0.40, -hh * 1.34)
+    crease.quadTo(side * hw * 0.38, -hh * 1.62,
+                  side * hw * 1.04, -hh * 0.96)
+    painter.drawPath(crease)
+    painter.restore()
+
+
+def _draw_brows(painter, a, cx, hy, rx, ry, s, side, lash):
+    raise_v = a.brow_raise()
     weight = a.emotion_weight()
+    brow_y = hy - ry * 0.17 - raise_v * ry * 0.06
+    tilt = 0.08
     if a.emotion == "sad":
-        lid = 1.0 - 0.18 * weight          # half-lidded, droopy
-    elif a.emotion == "surprised":
-        lid = 1.0 + 0.12 * weight          # wide eyes
-    else:
-        lid = 1.0
-    eye_dx = head_r * 0.42
-    eye_dy = head_r * 0.10
-    lash = preset.get("lash", preset["hair_dark"])
-    happy = a.happy_eyes()
-    for side in (-1.0, 1.0):
-        ex = head.x() + side * eye_dx + look_x * head_r * 0.09
-        ey = head.y() + eye_dy + look_y * head_r * 0.12
-        _draw_eye(painter, ex, ey,
-                  head_r * 0.145, head_r * 0.30 * openness * lid,
-                  preset["eye"], openness, look_x, side, s, lash, happy)
-
-    # brows — the single strongest emotion cue after the mouth
-    brow_raise = a.brow_raise()
-    brow_y = head.y() - head_r * 0.20 - brow_raise * head_r * 0.10
-    tilt = 0.16 if a.state == "ERROR" else 0.03
-    if a.emotion == "sad":
-        tilt = -0.26 * weight              # inner ends up = worried
+        tilt = -0.34 * weight
     elif a.emotion == "surprised":
         tilt = 0.0
     elif a.emotion == "curious":
-        tilt = 0.12 * weight
-    brow_pen = QPen(QColor(lash), 2.0 * s)
-    brow_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(brow_pen)
-    for side in (-1.0, 1.0):
-        bx = head.x() + side * eye_dx
-        painter.drawLine(
-            QPointF(bx - head_r * 0.13, brow_y + side * tilt * head_r * 0.22),
-            QPointF(bx + head_r * 0.13, brow_y))
+        tilt = 0.20 * weight
+    if a.state == "ERROR":
+        tilt = 0.16
+    bx = cx + side * rx * 0.40
+    half = rx * 0.21
+    outer_x = bx - side * half
+    inner_x = bx + side * half
+    outer_y = brow_y + tilt * ry * 0.09
+    inner_y = brow_y - ry * 0.012 - tilt * ry * 0.02
+    mid_y = brow_y - ry * 0.045
+    thick = max(0.7, 1.0 * s)
+    brow = QPainterPath()
+    brow.moveTo(outer_x, outer_y)
+    brow.cubicTo(bx - side * half * 0.3, mid_y,
+                 bx + side * half * 0.25, mid_y - ry * 0.008,
+                 inner_x, inner_y)
+    brow.cubicTo(bx + side * half * 0.25, mid_y - ry * 0.008 + thick,
+                 bx - side * half * 0.3, mid_y + thick * 0.7,
+                 outer_x, outer_y)
+    brow.closeSubpath()
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.fillPath(brow, _qc(QColor(lash).darker(108).name(), 185))
 
-    # blush
-    blush_a = int(28 + 92 * a.blush())
-    for side in (-1.0, 1.0):
-        bl = QPainterPath()
-        bl.addEllipse(QPointF(head.x() + side * head_r * 0.58,
-                              head.y() + head_r * 0.34),
-                      head_r * 0.13, head_r * 0.075)
-        color = QColor("#ef8b8b")
-        color.setAlpha(max(0, min(255, blush_a)))
-        painter.fillPath(bl, color)
 
-    # ---- mouth (driven by live audio amplitude while SPEAKING)
-    mo = a.mouth_open()
-    curve = a.mouth_curve()
-    shape = a.mouth_shape()
-    mouth_y = head.y() + head_r * 0.48
-    mw = head_r * (0.20 + 0.10 * mo) * (0.92 + 0.16 * shape)
-    mh = max(1.2 * s, head_r * (0.04 + 0.34 * mo) * (1.18 - 0.30 * shape))
+def _draw_mouth(painter, a, cx, my, rx, ry, s):
+    mo, curve, shape = a.mouth_open(), a.mouth_curve(), a.mouth_shape()
+    mw = rx * (0.125 + 0.06 * mo) * (0.92 + 0.16 * shape)
+    mh = max(1.3 * s, ry * (0.045 + 0.24 * mo))
+
     if mo < 0.08:
+        # closed: a single soft line, lifted at the corners by the emotion
+        lift = ry * 0.05 * max(0.0, curve)
         smile = QPainterPath()
-        lift = head_r * 0.05 * max(0.0, curve)
-        smile.moveTo(head.x() - mw / 2, mouth_y - lift)
-        smile.quadTo(head.x(), mouth_y + head_r * 0.10 * curve,
-                     head.x() + mw / 2, mouth_y - lift)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor("#8a4a5c"), 2.0 * s,
+        smile.moveTo(cx - mw, my - lift * 0.5)
+        smile.quadTo(cx, my + ry * 0.10 * curve, cx + mw, my - lift * 0.5)
+        painter.setPen(QPen(_qc("#9d4a5e", 235), max(1.3, 1.7 * s),
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(smile)
-    else:
-        mp = QPainterPath()
-        mp.addRoundedRect(QRectF(head.x() - mw / 2, mouth_y - mh / 2,
-                                 mw, mh), mh / 2, mh / 2)
-        painter.fillPath(mp, QColor("#5b2733"))
-        tongue = QPainterPath()
-        tongue.addEllipse(QPointF(head.x(), mouth_y + mh * 0.28),
-                          mw * 0.30, mh * 0.30)
-        tcol = QColor("#d96a80")
-        painter.fillPath(tongue, tcol)
+        # soft lower lip: a pale highlight, not a second stroke
+        pad = QPainterPath()
+        pad.moveTo(cx - mw * 0.55, my + ry * 0.026)
+        pad.quadTo(cx, my + ry * 0.070 + ry * 0.04 * curve,
+                   cx + mw * 0.55, my + ry * 0.026)
+        painter.setPen(QPen(_qc("#f7b6ba", 150), max(0.9, 1.1 * s),
+                            Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawPath(pad)
+        return
+
+    mouth = QPainterPath()
+    mouth.addRoundedRect(QRectF(cx - mw * 0.52, my - mh * 0.55,
+                                mw * 1.04, mh * 1.10),
+                         mh * 0.52, mh * 0.52)
+    painter.setPen(Qt.PenStyle.NoPen)
+    outer = QLinearGradient(0.0, my - mh, 0.0, my + mh)
+    outer.setColorAt(0.0, QColor("#4a1a27"))
+    outer.setColorAt(1.0, QColor("#73273a"))
+    painter.fillPath(mouth, QBrush(outer))
+    # tongue sits low in the opening
+    tongue = QPainterPath()
+    tongue.addEllipse(QPointF(cx, my + mh * 0.42), mw * 0.30, mh * 0.30)
+    painter.fillPath(tongue, QColor("#c2586d"))
+    # upper teeth hint keeps the opening from reading as a black blob
+    teeth = QPainterPath()
+    teeth.addRoundedRect(QRectF(cx - mw * 0.44, my - mh * 0.52,
+                                mw * 0.88, mh * 0.22),
+                         mh * 0.10, mh * 0.10)
+    painter.fillPath(teeth, _qc("#fff4f2", 210))
 
 
-def paint_character(painter: QPainter, a: CharacterAnimator,
+# ------------------------------------------------------------------- head
+
+def _paint_ear(painter, cx, hy, rx, ry, s, side, line):
+    ear = QPainterPath()
+    ear.addEllipse(QPointF(cx + side * rx * 0.92, hy + ry * 0.10),
+                   rx * 0.16, ry * 0.20)
+    painter.fillPath(ear, QColor(SKIN))
+    painter.setPen(QPen(_qc(line, 95), max(0.7, 0.8 * s)))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(ear)
+    inner = QPainterPath()
+    inner.addEllipse(QPointF(cx + side * rx * 0.93, hy + ry * 0.13),
+                     rx * 0.06, ry * 0.09)
+    painter.fillPath(inner, QColor(SKIN_SHADE))
+
+
+def _paint_head(painter, a, preset, cx, hy, rx, ry, s, style, accent, h):
+    line = _hair_line(preset)
+    lash = preset.get("lash", LASH_DARK)
+    no_pen = Qt.PenStyle.NoPen
+    no_brush = Qt.BrushStyle.NoBrush
+    sway = a.sway()
+
+    for side in (-1.0, 1.0):
+        _paint_ear(painter, cx, hy, rx, ry, s, side, line)
+
+    # ---- face: warm gradient with a jaw shadow and a rim light
+    face = _face_path(cx, hy, rx, ry)
+    skin = QLinearGradient(0.0, hy - ry, 0.0, hy + ry)
+    skin.setColorAt(0.0, QColor(SKIN).lighter(103))
+    skin.setColorAt(0.62, QColor(SKIN))
+    skin.setColorAt(1.0, QColor(SKIN_SHADE).lighter(104))
+    painter.fillPath(face, QBrush(skin))
+    painter.setPen(QPen(_qc("#b97e73", 120), max(0.8, 0.95 * s)))
+    painter.setBrush(no_brush)
+    painter.drawPath(face)
+
+    painter.save()
+    painter.setClipPath(face)
+    jaw = QRadialGradient(QPointF(cx, hy + ry * 0.92), rx * 0.92)
+    jaw.setColorAt(0.0, _qc(SKIN_DEEP, 70))
+    jaw.setColorAt(1.0, _qc(SKIN_DEEP, 0))
+    painter.setPen(no_pen)
+    painter.setBrush(QBrush(jaw))
+    painter.drawEllipse(QPointF(cx, hy + ry * 0.92), rx * 0.96, ry * 0.56)
+    rim = QRadialGradient(QPointF(cx, hy + ry * 0.04), rx * 1.12)
+    rim.setColorAt(0.58, _qc(SKIN_DEEP, 0))
+    rim.setColorAt(1.0, _qc(SKIN_DEEP, 62))
+    painter.setBrush(QBrush(rim))
+    painter.drawPath(face)
+    # fringe shadow on the forehead, hugging its actual edge
+    forehead = QLinearGradient(0.0, hy - ry * 0.95, 0.0, hy - ry * 0.35)
+    forehead.setColorAt(0.0, _qc(SKIN_DEEP, 92))
+    forehead.setColorAt(1.0, _qc(SKIN_DEEP, 0))
+    painter.setBrush(QBrush(forehead))
+    painter.drawRect(QRectF(cx - rx, hy - ry, rx * 2.0, ry * 0.9))
+    # a soft band just under the hair edge stops the cut looking pasted on
+    band = _fringe_path(cx, hy + ry * 0.02, rx, ry).subtracted(
+        _fringe_path(cx, hy - ry * 0.14, rx, ry))
+    painter.setBrush(_qc(SKIN_DEEP, 46))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawPath(band)
+    # blush
+    blush_a = int(24 + 54 * a.blush())
+    for side in (-1.0, 1.0):
+        cheek = QRadialGradient(
+            QPointF(cx + side * rx * 0.62, hy + ry * 0.36), rx * 0.28)
+        cheek.setColorAt(0.0, _qc("#f28b9b", blush_a))
+        cheek.setColorAt(1.0, _qc("#f28b9b", 0))
+        painter.setBrush(QBrush(cheek))
+        painter.drawEllipse(QPointF(cx + side * rx * 0.62, hy + ry * 0.36),
+                            rx * 0.28, ry * 0.14)
+    painter.restore()
+
+    # ---- eyes
+    look_x, look_y = a.look()
+    openness = a.eye_open()
+    sleepy = a.emotion_weight() if a.emotion == "sad" else 0.0
+    happy = a.happy_eyes()
+    eye_dx = rx * 0.355
+    eye_y = hy + ry * 0.13
+    hw, hh = rx * 0.265, ry * 0.185
+    for side in (-1.0, 1.0):
+        _draw_eye(painter, cx + side * eye_dx,
+                  eye_y + look_y * ry * 0.07,
+                  hw, hh, preset["eye"], look_x, look_y,
+                  openness, side, s, lash, happy, sleepy)
+        _draw_brows(painter, a, cx, hy, rx, ry, s, side, lash)
+
+    # ---- nose: a shadow tick and a pin light, never a drawn triangle
+    nose_y = hy + ry * 0.34
+    tip = QPainterPath()
+    tip.moveTo(cx - 0.5 * s, nose_y + 2.4 * s)
+    tip.quadTo(cx + 1.6 * s, nose_y - 0.6 * s,
+               cx + 2.6 * s, nose_y + 2.0 * s)
+    tip.quadTo(cx + 1.0 * s, nose_y + 1.5 * s,
+               cx - 0.5 * s, nose_y + 2.4 * s)
+    painter.setPen(no_pen)
+    painter.fillPath(tip, _qc(SKIN_DEEP, 105))
+    painter.setBrush(_qc("#ffffff", 110))
+    painter.drawEllipse(QPointF(cx + 0.5 * s, nose_y - 1.2 * s),
+                        0.9 * s, 0.8 * s)
+
+    _draw_mouth(painter, a, cx, hy + ry * 0.56, rx, ry, s)
+
+    # ---- two thin strands falling over the cheeks. The face-framing mass
+    # comes from the back hair; these only add movement.
+    for side, length in ((-1.0, 1.00), (1.0, 0.86)):
+        root = QPointF(cx + side * rx * 0.90, hy - ry * 0.18)
+        tip = QPointF(cx + side * (rx * 0.84 + sway * 1.2 * s),
+                      hy + ry * (0.86 * length))
+        _hair_lock(painter, root, tip, rx * 0.19, rx * 0.02,
+                   side * (-rx * 0.05 + sway * 0.3 * s),
+                   QColor(preset["hair_light"]).darker(102).name(),
+                   preset["hair_dark"], s,
+                   ink=QPen(_qc(line, 110), max(0.6, 0.7 * s)),
+                   highlight=False)
+
+
+
+    # ---- scalp behind the fringe, so no skin shows through the parting
+    scalp = QPainterPath()
+    scalp.addEllipse(QPointF(cx, hy - ry * 0.08), rx * 1.00, ry * 0.98)
+    painter.save()
+    painter.setClipRect(QRectF(cx - rx * 1.1, hy - ry * 1.2,
+                               rx * 2.2, ry * 0.94))
+    scalp_grad = QLinearGradient(0.0, hy - ry * 1.02, 0.0, hy - ry * 0.16)
+    scalp_grad.setColorAt(0.0, QColor(preset["hair_light"]).lighter(116))
+    scalp_grad.setColorAt(1.0, QColor(preset["hair_dark"]).lighter(104))
+    painter.fillPath(scalp, QBrush(scalp_grad))
+    painter.restore()
+
+    # ---- the fringe: one sweep, shaded like hair rather than cut from paper
+    fringe = _fringe_path(cx, hy, rx, ry)
+    fringe_grad = QLinearGradient(0.0, hy - ry * 1.04, 0.0, hy - ry * 0.22)
+    fringe_grad.setColorAt(0.0, QColor(preset["hair_light"]).lighter(120))
+    fringe_grad.setColorAt(0.50, QColor(preset["hair_light"]))
+    fringe_grad.setColorAt(1.0, QColor(preset["hair_dark"]).lighter(104))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.fillPath(fringe, QBrush(fringe_grad))
+
+    painter.save()
+    painter.setClipPath(fringe)
+    # bright band across the crown, then a soft shadow under the hairline
+    sheen = QLinearGradient(0.0, hy - ry * 1.06, 0.0, hy - ry * 0.44)
+    sheen.setColorAt(0.0, _qc("#ffffff", 0))
+    sheen.setColorAt(0.52, _qc("#ffffff", 88))
+    sheen.setColorAt(1.0, _qc("#ffffff", 0))
+    painter.setBrush(QBrush(sheen))
+    painter.drawEllipse(QPointF(cx, hy - ry * 0.74), rx * 1.00, ry * 0.30)
+    under = QLinearGradient(0.0, hy - ry * 0.62, 0.0, hy - ry * 0.24)
+    under.setColorAt(0.0, _qc(preset["hair_dark"], 0))
+    under.setColorAt(1.0, _qc(preset["hair_dark"], 120))
+    painter.setBrush(QBrush(under))
+    painter.drawRect(QRectF(cx - rx * 1.1, hy - ry * 0.62, rx * 2.2, ry * 0.42))
+    # a few soft strands that follow the sweep (no radial sunbeams)
+    painter.setPen(QPen(_qc(QColor(preset["hair_dark"]).darker(140).name(), 38),
+                        max(0.6, 0.7 * s), Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for frac in (-0.52, 0.06, 0.58):
+        strand = QPainterPath()
+        strand.moveTo(cx + frac * rx * 0.86, hy - ry * 1.02)
+        strand.cubicTo(cx + frac * rx * 0.94, hy - ry * 0.78,
+                       cx + frac * rx * 0.99, hy - ry * 0.56,
+                       cx + frac * rx * 1.01, hy - ry * 0.30)
+        painter.drawPath(strand)
+    painter.restore()
+    painter.setPen(QPen(_qc(line, 90), max(0.5, 0.6 * s)))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(fringe)
+
+    # ---- ahoge: two strands of hair standing up, drawn tapered
+    painter.save()
+    painter.translate(cx + 3.0 * s, hy - ry * 0.86)
+    painter.rotate(-sway * 10.0)
+    _hair_lock(painter, QPointF(0.0, 0.0), QPointF(15.0 * s, -17.0 * s),
+               5.0 * s, 0.6 * s, 5.0 * s,
+               preset["hair_light"], preset["hair_dark"], s,
+               ink=QPen(_qc(line, 120), max(0.6, 0.7 * s)), highlight=False)
+    painter.restore()
+
+    # ---- ribbons where the tails attach
+    if style in ("twin_tails", "ponytail"):
+        sides = (-1.0, 1.0) if style == "twin_tails" else (1.0,)
+        for side in sides:
+            _paint_ribbon(painter, cx + side * rx * 0.94, hy - ry * 0.44,
+                          side, QColor(preset["eye"]).darker(135), s * 0.62)
+
+
+def _paint_ribbon(painter, ax, ay, side, accent, s):
+    """A small bow: two loops, a knot and two tails."""
+    color = QColor(accent)
+    for dy in (-1.0, 1.0):
+        loop = QPainterPath()
+        loop.moveTo(ax, ay + dy * 1.0 * s)
+        loop.cubicTo(ax + side * 5.0 * s, ay + dy * 9.0 * s,
+                     ax + side * 13.0 * s, ay + dy * 7.0 * s,
+                     ax + side * 10.5 * s, ay + dy * 2.0 * s)
+        loop.cubicTo(ax + side * 8.0 * s, ay - dy * 2.2 * s,
+                     ax + side * 3.0 * s, ay - dy * 1.2 * s,
+                     ax, ay + dy * 1.0 * s)
+        loop.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.fillPath(loop, color.darker(112))
+    tails = QPainterPath()
+    tails.moveTo(ax, ay + 1.6 * s)
+    tails.quadTo(ax + side * 3.0 * s, ay + 10.0 * s,
+                 ax + side * 7.0 * s, ay + 15.0 * s)
+    tails.quadTo(ax + side * 4.0 * s, ay + 7.0 * s,
+                 ax + side * 1.0 * s, ay + 2.0 * s)
+    tails.closeSubpath()
+    painter.fillPath(tails, color.darker(135))
+    knot = QPainterPath()
+    knot.addEllipse(QPointF(ax, ay), 3.0 * s, 3.2 * s)
+    painter.fillPath(knot, color.lighter(118))
+
+
+# --------------------------------------------------------------- body
+
+def _torso_path(cx, top, h, s):
+    sh = 34.0 * s
+    waist_y = top + 44.0 * s
+    waist = 24.0 * s
+    hem = 36.0 * s
+    torso = QPainterPath()
+    torso.moveTo(cx - sh * 0.94, top + 7.0 * s)
+    torso.cubicTo(cx - sh * 0.86, top + 2.0 * s,
+                  cx - 19.0 * s, top - 1.0 * s,
+                  cx - 10.0 * s, top - 1.0 * s)
+    torso.lineTo(cx + 10.0 * s, top - 1.0 * s)
+    torso.cubicTo(cx + 19.0 * s, top - 1.0 * s,
+                  cx + sh * 0.86, top + 2.0 * s,
+                  cx + sh * 0.94, top + 7.0 * s)
+    torso.cubicTo(cx + sh * 0.92, top + 24.0 * s,
+                  cx + waist + 3.0 * s, waist_y - 10.0 * s,
+                  cx + waist, waist_y)
+    torso.cubicTo(cx + waist + 6.0 * s, waist_y + 14.0 * s,
+                  cx + hem - 7.0 * s, h, cx + hem, h + 8.0 * s)
+    torso.lineTo(cx - hem, h + 8.0 * s)
+    torso.cubicTo(cx - hem + 7.0 * s, h,
+                  cx - waist - 6.0 * s, waist_y + 14.0 * s,
+                  cx - waist, waist_y)
+    torso.cubicTo(cx - waist - 3.0 * s, waist_y - 10.0 * s,
+                  cx - sh * 0.92, top + 24.0 * s,
+                  cx - sh * 0.94, top + 7.0 * s)
+    torso.closeSubpath()
+    return torso
+
+
+def _paint_arm(painter, a, preset, side, shoulder, hand, s, shirt_top,
+               shirt_bot, accent):
+    """Upper arm + forearm + hand, with a short puff sleeve and a cuff."""
+    skin_pen = QPen(QColor(SKIN), max(4.2, 7.4 * s))
+    skin_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    outline = QPen(_qc(SKIN_DEEP, 90), max(5.2, 9.4 * s))
+    outline.setCapStyle(Qt.PenCapStyle.RoundCap)
+
+    elbow = QPointF(shoulder.x() + side * (6.0 * s + abs(hand.x() - shoulder.x()) * 0.10),
+                    (shoulder.y() + hand.y()) * 0.5)
+    arm = QPainterPath(shoulder)
+    arm.cubicTo(elbow.x(), elbow.y() - 6.0 * s,
+                elbow.x() + side * 2.0 * s, elbow.y() + 4.0 * s,
+                hand.x(), hand.y())
+
+    painter.setPen(outline)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(arm)
+    painter.setPen(skin_pen)
+    painter.drawPath(arm)
+
+    # sleeve cap: a rounded shoulder of fabric over the arm joint
+    cap = QPainterPath()
+    cap.addEllipse(QPointF(shoulder.x() + side * 1.0 * s, shoulder.y() + 0.5 * s),
+                   8.4 * s, 9.0 * s)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(shirt_top.lighter(103))
+    painter.drawPath(cap)
+
+    # cuff + sleeve cap in the blouse fabric
+    cuff_at = arm.pointAtPercent(0.30)
+    sleeve_pen = QPen(shirt_top.lighter(106), max(4.6, 9.2 * s))
+    sleeve_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(sleeve_pen)
+    painter.drawLine(QPointF(shoulder.x() - side * 4.0 * s,
+                             shoulder.y() - 1.0 * s), cuff_at)
+    painter.setPen(QPen(_qc(shirt_bot.darker(215).name(), 130),
+                        max(0.7, 0.8 * s)))
+    painter.drawLine(QPointF(cuff_at.x() - 2.4 * s, cuff_at.y() - 1.0 * s),
+                     QPointF(cuff_at.x() + 2.4 * s, cuff_at.y() + 1.0 * s))
+
+    # hand: palm, thumb, three finger creases
+    palm = QPainterPath()
+    palm.addEllipse(hand, 5.4 * s, 6.2 * s)
+    painter.setPen(QPen(_qc(SKIN_DEEP, 145), max(0.7, 0.8 * s)))
+    painter.setBrush(QColor(SKIN).lighter(103))
+    painter.drawPath(palm)
+    painter.setPen(QPen(_qc(SKIN_DEEP, 135), max(0.6, 0.7 * s),
+                        Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    thumb = QPainterPath()
+    thumb.moveTo(hand.x() + side * 2.0 * s, hand.y() - 3.4 * s)
+    thumb.quadTo(hand.x() + side * 4.6 * s, hand.y() - 1.0 * s,
+                 hand.x() + side * 3.2 * s, hand.y() + 1.6 * s)
+    painter.drawPath(thumb)
+    for i in (-1.4, 0.2, 1.6):
+        painter.drawLine(
+            QPointF(hand.x() + side * 3.6 * s, hand.y() + i * s),
+            QPointF(hand.x() + side * 5.0 * s, hand.y() + (i + 0.6) * s))
+
+
+def _paint_body(painter, a, preset, cx, hy, rx, ry, s, w, h,
+                accent, hand_l, hand_r, top):
+    """Shoulders, arms, blouse and skirt. Narrow shoulders against a large
+    head is what makes the silhouette read as a girl, not a chess piece."""
+    no_brush = Qt.BrushStyle.NoBrush
+    shirt_top = QColor(preset["dress_top"])
+    shirt_bot = QColor(preset["dress_bot"])
+    sh = 34.0 * s
+
+    # ---- arms behind the torso
+    for side, hand in ((-1.0, hand_l), (1.0, hand_r)):
+        shoulder = QPointF(cx + side * (sh - 6.0 * s), top + 6.0 * s)
+        _paint_arm(painter, a, preset, side, shoulder, hand, s,
+                   shirt_top, shirt_bot, accent)
+
+    # ---- torso
+    torso = _torso_path(cx, top, h, s)
+    torso_grad = QLinearGradient(0.0, top, 0.0, h + 6.0 * s)
+    torso_grad.setColorAt(0.0, shirt_top.lighter(116))
+    torso_grad.setColorAt(0.5, shirt_top)
+    torso_grad.setColorAt(1.0, shirt_bot)
+    painter.fillPath(torso, QBrush(torso_grad))
+    painter.save()
+    painter.setClipPath(torso)
+    edges = QLinearGradient(cx - sh, 0.0, cx + sh, 0.0)
+    edges.setColorAt(0.0, _qc(shirt_bot.darker(185).name(), 130))
+    edges.setColorAt(0.20, _qc(shirt_bot.darker(185).name(), 0))
+    edges.setColorAt(0.80, _qc(shirt_bot.darker(185).name(), 0))
+    edges.setColorAt(1.0, _qc(shirt_bot.darker(185).name(), 130))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(edges))
+    painter.drawRect(QRectF(cx - sh, top - 8.0 * s, sh * 2.0, h - top + 16.0 * s))
+    # soft chest light
+    chest = QRadialGradient(QPointF(cx - 5.0 * s, top + 16.0 * s), 24.0 * s)
+    chest.setColorAt(0.0, _qc("#ffffff", 40))
+    chest.setColorAt(1.0, _qc("#ffffff", 0))
+    painter.setBrush(QBrush(chest))
+    painter.drawEllipse(QPointF(cx - 5.0 * s, top + 16.0 * s),
+                        24.0 * s, 20.0 * s)
+    painter.restore()
+    painter.setPen(QPen(_qc(shirt_bot.darker(210).name(), 115),
+                        max(0.8, 0.9 * s)))
+    painter.setBrush(no_brush)
+    painter.drawPath(torso)
+
+    # ---- sailor collar: back band + two flaps with an accent stripe
+    collar = QPainterPath()
+    collar.moveTo(cx - 19.0 * s, top + 1.0 * s)
+    collar.quadTo(cx, top + 9.0 * s, cx + 19.0 * s, top + 1.0 * s)
+    collar.quadTo(cx + 15.0 * s, top - 5.0 * s, cx, top - 5.0 * s)
+    collar.quadTo(cx - 15.0 * s, top - 5.0 * s, cx - 19.0 * s, top + 1.0 * s)
+    collar.closeSubpath()
+    painter.setPen(QPen(_qc(shirt_bot.darker(205).name(), 110),
+                        max(0.7, 0.8 * s)))
+    painter.setBrush(QColor("#f7f4fb"))
+    painter.drawPath(collar)
+    for side in (-1.0, 1.0):
+        flap = QPainterPath()
+        flap.moveTo(cx + side * 3.0 * s, top + 3.0 * s)
+        flap.lineTo(cx + side * 15.0 * s, top + 2.0 * s)
+        flap.lineTo(cx + side * 10.0 * s, top + 15.0 * s)
+        flap.lineTo(cx + side * 3.5 * s, top + 7.0 * s)
+        flap.closeSubpath()
+        painter.setBrush(QColor("#f7f4fb"))
+        painter.drawPath(flap)
+        painter.setPen(QPen(QColor(accent), max(0.7, 1.0 * s)))
+        painter.setBrush(no_brush)
+        stripe = QPainterPath()
+        stripe.moveTo(cx + side * 5.2 * s, top + 5.0 * s)
+        stripe.lineTo(cx + side * 12.6 * s, top + 4.2 * s)
+        painter.drawPath(stripe)
+
+    # ---- ribbon at the throat
+    _paint_ribbon(painter, cx, top + 11.0 * s, 1.0,
+                  QColor(preset["eye"]).darker(125), s * 1.45)
+
+    # ---- skirt with pleats
+    painter.save()
+    painter.setClipPath(torso)
+    waist_y = top + 44.0 * s
+    skirt = QPainterPath()
+    skirt.moveTo(cx - 24.0 * s, waist_y)
+    skirt.lineTo(cx + 24.0 * s, waist_y)
+    skirt.lineTo(cx + 37.0 * s, h + 8.0 * s)
+    skirt.lineTo(cx - 37.0 * s, h + 8.0 * s)
+    skirt.closeSubpath()
+    skirt_grad = QLinearGradient(0.0, waist_y, 0.0, h + 8.0 * s)
+    skirt_grad.setColorAt(0.0, QColor(preset["dress_bot"]).lighter(118))
+    skirt_grad.setColorAt(1.0, QColor(preset["dress_bot"]).darker(122))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(skirt_grad))
+    painter.drawPath(skirt)
+    for frac in (-0.72, -0.36, 0.0, 0.36, 0.72):
+        pleat = QPainterPath()
+        pleat.moveTo(cx + frac * 23.0 * s, waist_y + 2.0 * s)
+        pleat.cubicTo(cx + frac * 27.0 * s, waist_y + 18.0 * s,
+                      cx + frac * 34.0 * s, h - 12.0 * s,
+                      cx + frac * 36.0 * s, h + 8.0 * s)
+        painter.setPen(QPen(_qc(shirt_bot.darker(190).name(), 80),
+                            max(0.8, 1.0 * s)))
+        painter.drawPath(pleat)
+    painter.restore()
+
+
+def _paint_neck(painter, cx, hy, rx, ry, s):
+    """Short tapered neck plus the shadow the chin casts on it."""
+    top = hy + ry * 0.58
+    bottom = hy + ry * 1.36
+    neck = QPainterPath()
+    neck.moveTo(cx - 5.6 * s, top)
+    neck.cubicTo(cx - 5.4 * s, top + 8.0 * s,
+                 cx - 6.8 * s, bottom - 5.0 * s,
+                 cx - 7.4 * s, bottom)
+    neck.lineTo(cx + 7.4 * s, bottom)
+    neck.cubicTo(cx + 6.8 * s, bottom - 5.0 * s,
+                 cx + 5.4 * s, top + 8.0 * s,
+                 cx + 5.6 * s, top)
+    neck.closeSubpath()
+    painter.fillPath(neck, QColor(SKIN))
+    painter.save()
+    painter.setClipPath(neck)
+    shadow = QLinearGradient(0.0, top, 0.0, top + ry * 0.52)
+    shadow.setColorAt(0.0, _qc(SKIN_DEEP, 160))
+    shadow.setColorAt(1.0, _qc(SKIN_DEEP, 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(shadow))
+    painter.drawRect(QRectF(cx - 12.0 * s, top, 24.0 * s, ry * 0.56))
+    painter.restore()
+
+
+# --------------------------------------------------------------- composer
+
+def paint_character(painter: QPainter, a: "CharacterAnimator",
                     preset: dict, w: int, h: int) -> None:
     """Paint one frame of the character described by ``preset``."""
     from ui.styles import STATE_COLORS
 
     style = preset.get("style", "twin_tails")
     s = w / CHAR_W
-    breath = a.breath()
     sway = a.sway()
-    cx = w / 2 + sway * 2.0 * s
+    cx = w / 2 + sway * 1.6 * s
+    accent = QColor(STATE_COLORS.get(a.state, STATE_COLORS["IDLE"])[0])
 
-    accent_hex = STATE_COLORS.get(a.state, STATE_COLORS["IDLE"])[0]
-    accent = QColor(accent_hex)
+    rx = 30.0 * s
+    ry = 34.0 * s
+    hy = 72.0 * s + a.breath() * 1.6 * s + a.head_bob() * s
 
-    head_r = 34.0 * s
-    head = QPointF(cx, 58.0 * s + breath * 2.0 * s + a.head_bob() * s)
-
-    # ---------------------------------------------------------- back hair
-    painter.fillPath(_hair_back_path(style, head, head_r, h, s),
-                     QColor(preset["hair_dark"]))
-    _draw_side_tails(painter, style, preset, head, head_r, s, sway, breath)
-
-    # ------------------------------------------------------------ neck
-    neck_w = head_r * 0.30
-    neck = QPainterPath()
-    neck.addRoundedRect(QRectF(head.x() - neck_w / 2,
-                               head.y() + head_r * 0.72,
-                               neck_w, head_r * 0.55),
-                        2.0 * s, 2.0 * s)
-    painter.fillPath(neck, QColor(SKIN_SHADE))
-
-    # ------------------------------------------------------------ body
-    body_top = 92.0 * s
-    body_h = h - body_top - 8.0 * s + breath * 2.0 * s
-    half_top, half_bot = 23.0 * s, 37.0 * s
-    _draw_dress(painter, preset, cx, body_top, body_h, half_top, half_bot, s)
-
-    # soft shadow under the chin
-    shadow = QPainterPath()
-    shadow.addEllipse(QPointF(cx, body_top + 4.0 * s),
-                      head_r * 0.55, 5.0 * s)
-    shade = QColor("#000000")
-    shade.setAlpha(45)
-    painter.fillPath(shadow, shade)
-
-    # white collar
-    collar_w = half_top * 1.5
-    collar = QPainterPath()
-    collar.addEllipse(QPointF(cx, body_top + 1.0 * s),
-                      collar_w / 2, 6.0 * s)
-    painter.fillPath(collar, QColor("#efeaff"))
-
-    # arms (behind the head, in front of the dress)
-    shoulder_y = body_top + 12.0 * s
     hand_l = QPointF(a.hands[0][0] * w, a.hands[0][1] * h)
     hand_r = QPointF(a.hands[1][0] * w, a.hands[1][1] * h)
-    sleeve_pen = QPen(QColor(preset["dress_top"]), 9.0 * s)
-    sleeve_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(Qt.PenStyle.NoPen)
-    for shoulder_x, hand in ((cx - half_top + 4.0 * s, hand_l),
-                             (cx + half_top - 4.0 * s, hand_r)):
-        painter.save()
-        painter.setPen(sleeve_pen)
-        painter.drawLine(QPointF(shoulder_x, shoulder_y), hand)
-        painter.restore()
-        palm = QPainterPath()
-        palm.addEllipse(hand, 6.5 * s, 6.5 * s)
-        painter.fillPath(palm, QColor(SKIN))
+    shoulder_y = hy + ry * 1.28
 
-    # bow under the collar (accent colored = agent state)
-    bow_y = body_top + 8.0 * s
-    for side in (-1.0, 1.0):
-        wing = QPainterPath()
-        wing.moveTo(cx, bow_y)
-        wing.lineTo(cx + side * 9.0 * s, bow_y - 5.0 * s)
-        wing.lineTo(cx + side * 9.0 * s, bow_y + 5.0 * s)
-        wing.closeSubpath()
-        painter.fillPath(wing, accent)
-    knot = QPainterPath()
-    knot.addEllipse(QPointF(cx, bow_y), 3.2 * s, 3.2 * s)
-    painter.fillPath(knot, accent.lighter(140))
+    _paint_hair_back(painter, preset, style, cx, hy, rx, ry, s, h)
+    _paint_tails(painter, preset, style, cx, hy, rx, ry, s, sway, a.breath())
+    _paint_body(painter, a, preset, cx, hy, rx, ry, s, w, h,
+                accent, hand_l, hand_r, shoulder_y)
+    _paint_neck(painter, cx, hy, rx, ry, s)
 
-    # ------------------------------------------------------------ head
-    # The whole head (hair, face, expression) is one group so it can tilt
-    # around the neck — that single transform is what makes listening and
-    # thinking read as body language instead of a static portrait.
+    # The head is one tilted group: that single transform is what makes
+    # listening and thinking read as body language, not a static portrait.
     painter.save()
-    pivot = QPointF(head.x(), head.y() + head_r * 1.3)
+    pivot = QPointF(cx, hy + ry * 1.55)
     painter.translate(pivot)
     painter.rotate(a.head_tilt())
     painter.translate(-pivot.x(), -pivot.y())
-    _paint_head(painter, a, preset, head, head_r, s, accent, style)
+    _paint_head(painter, a, preset, cx, hy, rx, ry, s, style, accent, h)
     painter.restore()
 
     # ---- state diamond floating above the head
     pulse = 0.5 + 0.5 * math.sin(a.t * 3.0)
-    size = (5.0 + 1.5 * pulse) * s
-    dy = head.y() - head_r * 1.32 - pulse * 2.0 * s
+    size = (4.6 + 1.4 * pulse) * s
+    dy = hy - ry * 1.52 - pulse * 2.0 * s
     diamond = QPainterPath()
     diamond.moveTo(cx, dy - size)
     diamond.lineTo(cx + size, dy)
     diamond.lineTo(cx, dy + size)
     diamond.lineTo(cx - size, dy)
     diamond.closeSubpath()
-    glow = QColor(accent_hex)
-    glow.setAlpha(90)
     halo = QPainterPath()
-    halo.addEllipse(QPointF(cx, dy), size * 1.8, size * 1.8)
-    painter.fillPath(halo, glow)
+    halo.addEllipse(QPointF(cx, dy), size * 2.0, size * 2.0)
+    halo_grad = QRadialGradient(QPointF(cx, dy), size * 2.0)
+    halo_grad.setColorAt(0.0, _qc(accent.name(), 110))
+    halo_grad.setColorAt(1.0, _qc(accent.name(), 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(halo_grad))
+    painter.drawPath(halo)
     painter.fillPath(diamond, accent)
 
 
 def render_preview(preset_id: str, size: int = 120) -> "QImage":
     """Render one static frame of a preset (IDLE pose) into a transparent
-    QImage — used by the Settings dialog for character thumbnails."""
-    image = QImage(size, int(size * CHAR_H / CHAR_W),
-                   QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
+    QImage — used by the Settings dialog for character thumbnails.
+
+    Drawn at 2x and downsampled, so thin lash and hair lines stay smooth."""
+    factor = 2
+    big = QImage(size * factor, int(size * CHAR_H / CHAR_W) * factor,
+                 QImage.Format.Format_ARGB32_Premultiplied)
+    big.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(big)
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         animator = CharacterAnimator()
@@ -820,10 +1386,12 @@ def render_preview(preset_id: str, size: int = 120) -> "QImage":
         paint_character(painter, animator,
                         CHARACTER_PRESETS.get(preset_id,
                                               CHARACTER_PRESETS[DEFAULT_CHARACTER]),
-                        image.width(), image.height())
+                        big.width(), big.height())
     finally:
         painter.end()
-    return image
+    return big.scaled(size, int(size * CHAR_H / CHAR_W),
+                      Qt.AspectRatioMode.IgnoreAspectRatio,
+                      Qt.TransformationMode.SmoothTransformation)
 
 
 class CharacterWidget(QWidget):
@@ -832,10 +1400,12 @@ class CharacterWidget(QWidget):
     def __init__(self, settings=None, island=None) -> None:
         super().__init__(None, Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.Tool)
+                         | Qt.WindowType.Tool
+                         | Qt.WindowType.WindowTransparentForInput)
         self.settings = settings
         self.island = island
         self.animator = CharacterAnimator()
+        self._apply_lip_sync_gain()
         self.preset_id = DEFAULT_CHARACTER
         if settings is not None:
             saved = str(settings.get("character.preset", DEFAULT_CHARACTER))
@@ -855,7 +1425,17 @@ class CharacterWidget(QWidget):
 
     # ------------------------------------------------------------- config
 
+    def _apply_lip_sync_gain(self) -> None:
+        if self.settings is None:
+            return
+        try:
+            self.animator.lip_sync_gain = max(
+                0.5, min(2.5, float(self.settings.get("character.lip_sync_gain", 1.0))))
+        except Exception:
+            self.animator.lip_sync_gain = 1.0
+
     def apply_scale(self) -> None:
+        self._apply_lip_sync_gain()
         scale = self._scale()
         self.setFixedSize(int(CHAR_W * scale), int(CHAR_H * scale))
 
