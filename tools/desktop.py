@@ -38,6 +38,11 @@ _NO_DIRECT_OPEN = {
     ".js", ".jse", ".wsf", ".reg", ".lnk", ".url",
 }
 
+# Where downloaded media and documents actually live. Visiting these before
+# the rest of a drive keeps a full-drive search inside its time budget.
+_PREFERRED_DIRS = ("Downloads", "Videos", "Movies", "Media", "Music",
+                   "Desktop", "Documents")
+
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 
 _SKIP_DIRS = {
@@ -167,9 +172,20 @@ def _search_files(
     deadline = time.monotonic() + MAX_SECONDS
 
     matches: list[str] = []
+    seen: set[str] = set()
     examined = 0
     timed_out = False
     stack: list[tuple[Path, int]] = [(root, 0) for root in roots]
+    # LIFO: pushing these last means they are scanned first, before a large
+    # drive can exhaust the time budget without reaching the media folders.
+    for root in roots:
+        for name in _PREFERRED_DIRS:
+            candidate = root / name
+            try:
+                if candidate.is_dir():
+                    stack.append((candidate, 0))
+            except OSError:
+                continue
     while stack and len(matches) < wanted and examined < MAX_ENTRIES:
         if time.monotonic() > deadline:
             timed_out = True
@@ -194,6 +210,10 @@ def _search_files(
                         continue
                     if suffix and not name.lower().endswith(f".{suffix}"):
                         continue
+                    key = entry.path.lower()
+                    if key in seen:
+                        continue  # a preferred folder is also seen on its drive
+                    seen.add(key)
                     matches.append(entry.path)
                     if len(matches) >= wanted:
                         break

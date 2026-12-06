@@ -467,7 +467,7 @@ def test_window_summary_groups_by_application():
 
 
 def test_schemas_for_selects_new_tools():
-    from tools import browser, desktop, system, windows
+    from tools import apps, browser, desktop, system, uia, windows
 
     context = ToolContext()
     context.settings = _ToolSettings()
@@ -475,6 +475,8 @@ def test_schemas_for_selects_new_tools():
     registry.register_many(browser.build_tools())
     registry.register_many(desktop.build_tools())
     registry.register_many(system.build_tools())
+    registry.register_many(uia.build_tools())
+    registry.register_many(apps.build_tools())
     registry.register_many(windows.build_tools())
 
     def names(text):
@@ -486,10 +488,14 @@ def test_schemas_for_selects_new_tools():
     assert "search_files" in names("do I have the harry potter movie downloaded")
     assert "open_path" in names("play the movie")
     assert "play_youtube" in names("play the first song there")
+    assert "press_keys" in names("press control l")
+    assert "ui_click" in names("click the sign in button")
+    assert "send_whatsapp_message" in names("send a whatsapp message to mom")
+    assert "vscode_type" in names("type hello in vs code")
 
 
 def test_new_tool_schemas_are_valid():
-    from tools import browser, desktop, system, windows
+    from tools import apps, browser, desktop, system, uia, windows
     from tools.permissions import validate_parameters
 
     samples = {
@@ -498,8 +504,16 @@ def test_new_tool_schemas_are_valid():
         "window_action": {"action": "minimize"},
         "open_path": {"path": "C:\\movie.mp4"},
         "type_into_window": {"text": "hi"},
+        "press_keys": {"keys": "ctrl+l"},
+        "click_at": {"x": 10, "y": 20},
+        "ui_click": {"name": "Send"},
+        "ui_read": {"name": "Address and search bar"},
+        "send_whatsapp_message": {"contact": "Mom", "message": "hi"},
+        "vscode_type": {"text": "hello"},
     }
-    tools = browser.build_tools() + desktop.build_tools() + system.build_tools() + windows.build_tools()
+    tools = (browser.build_tools() + desktop.build_tools()
+             + system.build_tools() + uia.build_tools()
+             + apps.build_tools() + windows.build_tools())
     for tool in tools:
         if tool.name not in samples:
             continue
@@ -610,6 +624,275 @@ def test_play_youtube_reports_when_nothing_is_found(monkeypatch):
     assert "couldn't find" in result["output"]
 
 
+# --------------------------------------------------- input + UI automation
+
+
+def test_press_keys_rejects_dangerous_combination(monkeypatch):
+    import tools.system as system
+
+    sent = []
+    monkeypatch.setattr(system, "_send_hotkey", sent.append)
+    result = system._press_keys("alt+f4", "", None)
+    assert result["success"] is False
+    assert sent == []
+
+
+def test_press_keys_focuses_window_and_sends_combo(monkeypatch):
+    import tools.system as system
+    import tools.windows as windows
+
+    monkeypatch.setattr(system.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        windows, "_focus_window",
+        lambda name, ctx: {"success": True, "output": "ok"},
+    )
+    sent = []
+    monkeypatch.setattr(system, "_send_hotkey", sent.append)
+
+    result = system._press_keys("control+shift+p", "code", None)
+
+    assert result["success"] is True
+    assert sent == [["ctrl", "shift", "p"]]
+    assert result["data"]["keys"] == ["ctrl", "shift", "p"]
+
+
+def test_send_click_normalises_coordinates(monkeypatch):
+    import tools.system as system
+
+    monkeypatch.setattr(system, "_virtual_screen", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(system.time, "sleep", lambda _s: None)
+    batches = []
+    monkeypatch.setattr(system, "_send_inputs", lambda batch: batches.extend(batch))
+
+    system._send_click(960, 540)
+
+    assert len(batches) == 3  # move + left down + left up
+    move = batches[0].u.mi
+    assert move.dwFlags & system._MOUSEEVENTF_ABSOLUTE
+    assert abs(move.dx - 32768) < 40
+    assert abs(move.dy - 32768) < 40
+
+
+def test_click_at_focuses_window_and_clicks(monkeypatch):
+    import tools.uia as uia
+    import tools.windows as windows
+
+    monkeypatch.setattr(uia.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        windows, "_focus_window",
+        lambda name, ctx: {"success": True, "output": "ok"},
+    )
+    clicked = []
+    monkeypatch.setattr(
+        uia, "_send_click",
+        lambda x, y, button, clicks: clicked.append((x, y, button, clicks)),
+    )
+
+    result = uia._click_at(10, 20, "right", 2, "notepad", None)
+
+    assert result["success"] is True
+    assert clicked == [(10, 20, "right", 2)]
+
+
+def test_click_at_reports_bad_coordinates(monkeypatch):
+    import tools.uia as uia
+
+    def boom(x, y, button, clicks):
+        raise ValueError("outside the screen")
+
+    monkeypatch.setattr(uia, "_send_click", boom)
+    result = uia._click_at(10, 10, "left", 1, "", None)
+    assert result["success"] is False
+    assert "outside" in result["output"]
+
+
+def test_ui_tools_explain_missing_uiautomation(monkeypatch):
+    import tools.uia as uia
+
+    monkeypatch.setattr(
+        uia, "_load_uia",
+        lambda: (None, "install uiautomation first"),
+    )
+    assert uia._ui_click("Send", "", "", None)["success"] is False
+    read = uia._ui_read("", "", "", 10, None)
+    assert read["success"] is False
+    assert "uiautomation" in read["output"]
+
+
+class _FakePatternId:
+    InvokePattern = 1
+    ValuePattern = 2
+
+
+class _FakeAuto:
+    PatternId = _FakePatternId
+
+
+class _FakeInvokePattern:
+    def __init__(self):
+        self.invoked = False
+
+    def Invoke(self):
+        self.invoked = True
+
+
+class _FakeControl:
+    def __init__(self, name="Sign in", ctype="ButtonControl", value=""):
+        self.Name = name
+        self.ControlTypeName = ctype
+        self.AutomationId = "id1"
+        self.IsEnabled = True
+        self.IsOffscreen = False
+        self.BoundingRectangle = (0, 0, 100, 30)
+        self._value = value
+        self._invoke = _FakeInvokePattern()
+
+    def GetPattern(self, pattern_id):
+        if pattern_id == _FakePatternId.InvokePattern:
+            return self._invoke
+        if pattern_id == _FakePatternId.ValuePattern:
+            return type("Value", (), {"Value": self._value})()
+        raise RuntimeError("unsupported")
+
+    def GetLegacyIAccessiblePattern(self):
+        return type("Legacy", (), {"Value": self._value})()
+
+
+def test_ui_click_invokes_named_control(monkeypatch):
+    import tools.uia as uia
+
+    control = _FakeControl()
+    monkeypatch.setattr(uia, "_load_uia", lambda: (_FakeAuto(), ""))
+    monkeypatch.setattr(uia, "_top_window", lambda auto, window: ("window", ""))
+    monkeypatch.setattr(
+        uia, "_find_control",
+        lambda auto, win, name, control_type="": control,
+    )
+
+    result = uia._ui_click("Sign in", "", "", None)
+
+    assert result["success"] is True
+    assert control._invoke.invoked is True
+    assert "Sign in" in result["output"]
+
+
+def test_ui_read_returns_control_value(monkeypatch):
+    import tools.uia as uia
+
+    control = _FakeControl(
+        name="Address and search bar", ctype="EditControl",
+        value="https://example.com",
+    )
+    monkeypatch.setattr(uia, "_load_uia", lambda: (_FakeAuto(), ""))
+    monkeypatch.setattr(uia, "_top_window", lambda auto, window: ("window", ""))
+    monkeypatch.setattr(
+        uia, "_find_control",
+        lambda auto, win, name, control_type="": control,
+    )
+
+    result = uia._ui_read("Address and search bar", "", "", 25, None)
+
+    assert result["success"] is True
+    assert result["data"]["value"] == "https://example.com"
+    assert "https://example.com" in result["output"]
+
+
+# ------------------------------------------------------- app keyboard recipes
+
+
+def test_send_whatsapp_requires_an_open_window(monkeypatch):
+    import tools.apps as apps
+
+    monkeypatch.setattr(apps, "_find_app_window", lambda *fragments: None)
+    result = apps._send_whatsapp_message("Mom", "hello", False, None)
+    assert result["success"] is False
+    assert "isn't open" in result["output"]
+
+
+def test_send_whatsapp_dry_run_opens_chat_without_sending(monkeypatch):
+    import tools.apps as apps
+    import tools.system as system
+
+    monkeypatch.setattr(apps.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        apps, "_find_app_window",
+        lambda *fragments: {"hwnd": 1, "title": "WhatsApp", "exe": "WhatsApp.exe"},
+    )
+    monkeypatch.setattr(apps, "_focus_app", lambda fragment, ctx: (True, "ok"))
+    typed, hotkeys, keys, clicks = [], [], [], []
+    monkeypatch.setattr(system, "_send_unicode_text", typed.append)
+    monkeypatch.setattr(system, "_send_hotkey", hotkeys.append)
+    monkeypatch.setattr(system, "_send_key", keys.append)
+    monkeypatch.setattr(apps, "_send_click", lambda *args: clicks.append(args))
+
+    result = apps._send_whatsapp_message("Mom", "hello", True, None)
+
+    assert result["success"] is True
+    assert "dry run" in result["output"]
+    assert typed == ["Mom"]  # only the search text, not the message
+    assert clicks == []
+    assert keys == [system._VK["enter"], system._VK["esc"]]
+
+
+def test_send_whatsapp_sends_message_through_the_composer(monkeypatch):
+    import tools.apps as apps
+    import tools.system as system
+
+    monkeypatch.setattr(apps.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        apps, "_find_app_window",
+        lambda *fragments: {"hwnd": 1, "title": "WhatsApp", "exe": "WhatsApp.exe"},
+    )
+    monkeypatch.setattr(apps, "_focus_app", lambda fragment, ctx: (True, "ok"))
+    monkeypatch.setattr(apps, "_window_rect", lambda hwnd: (0, 0, 1000, 800))
+    typed, hotkeys, keys, clicks = [], [], [], []
+    monkeypatch.setattr(system, "_send_unicode_text", typed.append)
+    monkeypatch.setattr(system, "_send_hotkey", hotkeys.append)
+    monkeypatch.setattr(system, "_send_key", keys.append)
+    monkeypatch.setattr(apps, "_send_click", lambda *args: clicks.append(args))
+
+    result = apps._send_whatsapp_message("Mom", "hello", False, None)
+
+    assert result["success"] is True
+    assert typed == ["Mom", "hello"]
+    assert clicks == [(500, 800 - 48)]
+    assert keys == [system._VK["enter"], system._VK["esc"],
+                    system._VK["enter"]]
+
+
+def test_vscode_type_opens_file_jumps_to_line_and_saves(monkeypatch):
+    import tools.apps as apps
+    import tools.system as system
+
+    monkeypatch.setattr(apps.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(apps, "_ensure_vscode", lambda file, ctx: ({"hwnd": 1}, ""))
+    typed, hotkeys, keys = [], [], []
+    monkeypatch.setattr(system, "_send_unicode_text", typed.append)
+    monkeypatch.setattr(system, "_send_hotkey", hotkeys.append)
+    monkeypatch.setattr(system, "_send_key", keys.append)
+
+    result = apps._vscode_type("print(1)", "main.py", 10, True, None)
+
+    assert result["success"] is True
+    assert typed == ["main.py", "10", "print(1)"]
+    assert ["ctrl", "p"] in hotkeys
+    assert ["ctrl", "g"] in hotkeys
+    assert ["ctrl", "s"] in hotkeys
+    assert keys == [system._VK["enter"], system._VK["enter"]]
+
+
+def test_vscode_type_reports_missing_editor(monkeypatch):
+    import tools.apps as apps
+
+    monkeypatch.setattr(
+        apps, "_ensure_vscode",
+        lambda file, ctx: (None, "VS Code isn't installed."),
+    )
+    result = apps._vscode_type("hello", "", None, False, None)
+    assert result["success"] is False
+    assert "installed" in result["output"]
+
+
 def test_send_hotkey_holds_modifier_and_releases_in_reverse(monkeypatch):
     import tools.system as system
 
@@ -626,3 +909,35 @@ def test_send_hotkey_holds_modifier_and_releases_in_reverse(monkeypatch):
         (ord("L"), system._KEYEVENTF_KEYUP),
         (0x11, system._KEYEVENTF_KEYUP),
     ]
+
+
+def test_alias_exe_outside_path_resolves_to_installed_app(tmp_path, monkeypatch):
+    # "vs code" maps to code.exe, which is not on PATH on a normal install.
+    import tools.windows as windows
+
+    target = tmp_path / "Programs" / "Microsoft VS Code" / "Code.exe"
+    target.parent.mkdir(parents=True)
+    target.write_text("", encoding="utf-8")
+    monkeypatch.setattr(windows.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(windows, "_find_start_menu_app", lambda _name: None)
+    monkeypatch.setattr(windows, "_COMMON_DIRS", [tmp_path])
+
+    assert windows._resolve_target("vs code") == str(target)
+    assert windows._resolve_target("vscode") == str(target)
+
+
+def test_search_files_looks_in_downloads_before_the_rest_of_the_drive(tmp_path):
+    import tools.desktop as desktop
+
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    wanted = downloads / "Holiday.Movie.2019.mkv"
+    wanted.write_bytes(b"x")
+    elsewhere = tmp_path / "zzz"
+    elsewhere.mkdir()
+    (elsewhere / "Holiday.Movie.2020.mkv").write_bytes(b"x")
+
+    result = desktop._search_files("holiday movie", folder=str(tmp_path), limit=1)
+
+    assert result["success"] is True
+    assert result["data"]["files"] == [str(wanted)]

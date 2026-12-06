@@ -240,7 +240,7 @@ class VoiceAgentApplication(QApplication):
         self.tool_context.timers = self.timers
 
         self.registry = ToolRegistry(self.tool_context)
-        from tools import browser, clipboard, desktop, media, notes, shell, system, timers, windows
+        from tools import apps, browser, clipboard, desktop, media, notes, shell, system, timers, uia, windows
 
         self.registry.register_many(windows.build_tools())
         self.registry.register_many(desktop.build_tools())
@@ -248,6 +248,8 @@ class VoiceAgentApplication(QApplication):
         self.registry.register_many(browser.build_tools())
         self.registry.register_many(notes.build_tools())
         self.registry.register_many(system.build_tools())
+        self.registry.register_many(uia.build_tools())
+        self.registry.register_many(apps.build_tools())
         self.registry.register_many(media.build_tools())
         self.registry.register_many(timers.build_tools())
         self.registry.register_many(shell.build_tools(enabled=bool(self.settings.get("tools.shell_enabled", False))))

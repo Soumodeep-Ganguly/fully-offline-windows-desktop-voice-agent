@@ -38,6 +38,12 @@ _ALIASES = {
     "notepad++": "notepad++.exe",
 }
 
+# Apps whose exe lives outside PATH even though the alias is well known.
+_KNOWN_INSTALLS = {
+    "code.exe": (r"Programs\Microsoft VS Code\Code.exe",),
+    "spotify.exe": (r"Spotify\Spotify.exe",),
+}
+
 # Shortcuts Windows installs its own Start Menu shortcuts into.
 _START_MENU_DIRS = (
     r"Microsoft\Windows\Start Menu\Programs",
@@ -94,7 +100,19 @@ def _resolve_target(name: str) -> str | None:
         return None
     lowered = name.lower()
     if lowered in _ALIASES:
-        return _ALIASES[lowered]
+        alias = _ALIASES[lowered]
+        if alias.startswith("ms-settings:"):
+            return alias
+        found = shutil.which(alias)
+        if found:
+            return found
+        for relative in _KNOWN_INSTALLS.get(alias.lower(), ()):
+            for base in _COMMON_DIRS:
+                candidate = base / relative if base else None
+                if candidate is not None and candidate.is_file():
+                    return str(candidate)
+        shortcut = _find_start_menu_app(name)
+        return shortcut or alias
     if "\\" in name or "/" in name:
         path = Path(name)
         return str(path) if path.exists() else None
@@ -175,6 +193,12 @@ def _window_matches(name: str, title: str, exe: str) -> bool:
     return wanted == exe_l or wanted in title_l or wanted in exe_l
 
 
+# Windows' own helper windows that would otherwise look like user apps.
+_SHELL_WINDOW_TITLES = {"Program Manager", "Microsoft Text Input Application",
+                       "Windows Input Experience"}
+_SHELL_EXES = {"textinputhost.exe"}
+
+
 def _open_windows() -> list[dict]:
     """Every visible, titled top-level window (hwnd, title, exe path)."""
     import win32api  # type: ignore
@@ -187,7 +211,7 @@ def _open_windows() -> list[dict]:
         if not win32gui.IsWindowVisible(hwnd):
             return
         title = win32gui.GetWindowText(hwnd) or ""
-        if not title:
+        if not title or title in _SHELL_WINDOW_TITLES:
             return
         exe = ""
         try:
@@ -198,6 +222,8 @@ def _open_windows() -> list[dict]:
                 win32api.CloseHandle(handle)
         except Exception:
             pass
+        if os.path.basename(exe or "").lower() in _SHELL_EXES:
+            return
         rows.append({"hwnd": hwnd, "title": title, "exe": exe})
 
     win32gui.EnumWindows(_collect, None)

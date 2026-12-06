@@ -24,6 +24,10 @@ psutil>=5.9.0
 # Windows automation (win32gui, win32clipboard, ...)
 pywin32>=306; sys_platform == "win32"
 
+# Windows UI Automation (ui_click/ui_read: find controls by accessible name).
+# Lightweight comtypes wrapper; imported lazily so missing installs still run.
+uiautomation>=2.0.20; sys_platform == "win32"
+
 # Speech-to-text — faster-whisper (CTranslate2, int8 CPU). Deliberately NOT
 # openai-whisper+torch: this stack uses far less RAM on a 16 GB machine.
 faster-whisper>=1.0.0

@@ -283,8 +283,17 @@ def _join_names(names: list[str]) -> str:
 
 
 def _launch(exe: str, url: str) -> None:
-    """Start a browser with a URL — separate so tests can fake it."""
-    subprocess.Popen([exe, url], shell=False, close_fds=True)  # noqa: S603 - fixed exe path
+    """Start a browser with a URL - separate so tests can fake it."""
+    args = [exe]
+    # Chromium exposes its page to Windows UI Automation (ui_click/ui_read) when
+    # accessibility is forced. Existing instances ignore the flag, so it only
+    # helps when the agent is the one launching the browser.
+    base = os.path.basename(str(exe or "")).lower()
+    if base.startswith(("chrome", "msedge", "brave", "vivaldi", "opera",
+                        "chromium")):
+        args.append("--force-renderer-accessibility")
+    args.append(url)
+    subprocess.Popen(args, shell=False, close_fds=True)  # noqa: S603 - fixed exe path
 
 
 def _exe_key(exe: str) -> str:

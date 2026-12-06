@@ -4,7 +4,7 @@ Every capability the assistant can act on is a registered tool. The LLM never
 runs code directly: it emits a tool name plus JSON arguments, and
 `ToolRegistry.execute` (`tools/registry.py`) validates, confirms and runs it.
 
-34 tools are defined; **33 are registered at startup** and `run_shell_command`
+40 tools are defined; **39 are registered at startup** and `run_shell_command`
 is registered only when `tools.shell_enabled` is on (default: off).
 
 `*` marks a required argument. Argument types are the ones declared in the
@@ -48,6 +48,7 @@ silently.
 | `type_text` | safe | `text*` (string) — typed into the focused window as Unicode, max 2000 chars |
 | `type_into_window` | safe | `text*` (string), `window` (string — app/title fragment, empty = focused), `press_enter` (boolean — submit a search) |
 | `press_key` | safe | `key*` (string) — e.g. `enter`, `tab`, `esc`, `up`, or a single character |
+| `press_keys` | safe | `keys*` (string) — key combo such as `ctrl+shift+p` or `win+d`; up to 4 keys, destructive combos (`alt+f4`, `ctrl+w`, `win+l`, …) are rejected; `window` (string — app/title fragment to focus first) |
 | `save_memory` | safe | `content*` (string) — persists a fact the user asks to remember |
 | `search_memory` | safe | `query*` (string) — returns up to 10 matches |
 
@@ -122,6 +123,41 @@ ask which to use instead of failing silently.
 query, then opens `watch?v=<id>&autoplay=1` in the same tab. It is the right
 tool for "play christmas songs" / "play the first song there"; `media_control`
 only sends play/pause/next keys and `open_path` is for local files.
+
+Browsers launched by the agent get `--force-renderer-accessibility` so their
+page controls are visible to the UI Automation tools below. An already-running
+browser keeps its own flags, so restart it once if `ui_click`/`ui_read` find
+nothing.
+
+## UI Automation and mouse — `tools/uia.py`
+
+| Tool | Permission | Arguments |
+| --- | --- | --- |
+| `click_at` | **confirm** | `x*` (integer), `y*` (integer) — physical screen pixels, `button` (string — `left`, `right`, `middle`), `clicks` (integer), `window` (string — app/title fragment to focus first) |
+| `ui_click` | **confirm** | `name*` (string — accessible name, exact then partial), `window` (string — empty = active window), `control_type` (string — e.g. `ButtonControl`, `HyperlinkControl`) |
+| `ui_read` | safe | `name` (string — empty = list the window's controls), `window` (string), `control_type` (string), `max_items` (integer, default 25, max 50) |
+
+These use Windows UI Automation (`uiautomation`, imported lazily; install it on
+Windows if missing). `ui_read` returns the accessible name, control type,
+automation id, enabled/offscreen state and value — use it to find a button or
+link before clicking it. `ui_click` prefers the Invoke pattern, falls back to
+the legacy default action, then to a centre click. `click_at` is the escape
+hatch for custom-drawn UIs (canvas, WebView2 apps) with no accessible controls.
+
+## App recipes — `tools/apps.py`
+
+| Tool | Permission | Arguments |
+| --- | --- | --- |
+| `send_whatsapp_message` | **confirm** | `contact*` (string — existing chat name), `message` (string — newlines become spaces, max 2000 chars), `dry_run` (boolean — open the chat without sending) |
+| `vscode_type` | safe | `text*` (string), `file` (string — opened with Ctrl+P), `line` (integer — jumped to with Ctrl+G), `save` (boolean — Ctrl+S after typing) |
+
+WhatsApp Desktop and VS Code do not expose their content to UI Automation, so
+these use the same keyboard choreography a person would: focus the window,
+search, then type with `SendInput`. WhatsApp opens `Ctrl+F` search, picks the
+top chat, clicks the composer near the bottom-centre of the window, types and
+presses Enter. It cannot verify the send, so the call is **confirm** and
+`dry_run` lets you open a chat safely first. `vscode_type` works with the open
+workspace's quick-open; save only when asked.
 
 ## Shell — `tools/shell.py` (opt-in)
 

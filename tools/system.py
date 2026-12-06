@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import datetime as dt
 import json
+import re
 import time
 from ctypes import wintypes
 
@@ -22,9 +23,38 @@ _VK = {
 }
 
 _INPUT_KEYBOARD = 1
+_INPUT_MOUSE = 0
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
 _MAX_TEXT = 2000
+
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+
+# Shortcuts that close apps, lock the PC, or open system-level menus: they
+# bypass the confirmation path used by close_application/lock_workstation.
+_BLOCKED_COMBOS = {
+    frozenset(("alt", "f4")),
+    frozenset(("ctrl", "w")),
+    frozenset(("ctrl", "shift", "w")),
+    frozenset(("win", "l")),
+    frozenset(("win", "d")),
+    frozenset(("win", "x")),
+    frozenset(("ctrl", "alt", "delete")),
+    frozenset(("ctrl", "shift", "esc")),
+}
+_KEY_ALIASES = {
+    "control": "ctrl", "return": "enter", "escape": "esc",
+    "del": "delete", "windows": "win", "meta": "win", "cmd": "win",
+    "pgup": "pageup", "pgdn": "pagedown",
+}
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -110,6 +140,64 @@ def _send_hotkey(keys: list[str]) -> None:
     events += [_key_input(vk, 0, _KEYEVENTF_KEYUP) for vk in reversed(vks)]
     _send_inputs(events)
     time.sleep(0.03)
+
+
+# --------------------------------------------------------------- mouse input
+
+_MOUSE_BUTTONS = {
+    "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+    "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+    "middle": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+}
+
+
+def _mouse_input(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> _INPUT:
+    inp = _INPUT()
+    inp.type = _INPUT_MOUSE
+    inp.u.mi.dx = dx
+    inp.u.mi.dy = dy
+    inp.u.mi.mouseData = data
+    inp.u.mi.dwFlags = flags
+    return inp
+
+
+def _virtual_screen() -> tuple[int, int, int, int]:
+    """(left, top, width, height) in physical pixels, multi-monitor aware."""
+    user32 = ctypes.windll.user32
+    left = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+    top = user32.GetSystemMetrics(77)    # SM_YVIRTUALSCREEN
+    width = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+    height = user32.GetSystemMetrics(79) # SM_CYVIRTUALSCREEN
+    if width <= 0 or height <= 0:
+        width = user32.GetSystemMetrics(0)
+        height = user32.GetSystemMetrics(1)
+    return left, top, width, height
+
+
+def _send_click(x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+    """Move the pointer and click at screen pixels using one SendInput batch."""
+    left, top, width, height = _virtual_screen()
+    if width <= 0 or height <= 0:
+        raise OSError("Could not read the screen size")
+    if not (left <= x < left + width and top <= y < top + height):
+        raise ValueError(f"({x}, {y}) is outside the screen")
+    name = str(button or "left").lower()
+    if name not in _MOUSE_BUTTONS:
+        raise ValueError(f"Unknown mouse button: {button}")
+    clicks = max(1, min(int(clicks or 1), 3))
+    ax = int(round((x - left) * 65535 / max(width - 1, 1)))
+    ay = int(round((y - top) * 65535 / max(height - 1, 1)))
+    _send_inputs([_mouse_input(
+        _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
+        ax, ay,
+    )])
+    time.sleep(0.08)
+    down, up = _MOUSE_BUTTONS[name]
+    events: list[_INPUT] = []
+    for _ in range(clicks):
+        events.extend((_mouse_input(down), _mouse_input(up)))
+    _send_inputs(events)
+    time.sleep(0.05)
 
 
 def _utf16_units(text: str) -> list[int]:
@@ -211,6 +299,46 @@ def _press_key(key: str, _ctx: ToolContext = None) -> dict:
         return {"success": False, "output": f"Could not press key: {exc}"}
 
 
+def _parse_combo(keys: str) -> list[str]:
+    parts = [p.strip().lower() for p in re.split(r"\s*\+\s*", str(keys or ""))
+             if p.strip()]
+    return [_KEY_ALIASES.get(p, p) for p in parts]
+
+
+def _press_keys(keys: str, window: str = "", _ctx: ToolContext = None) -> dict:
+    """Press a keyboard shortcut such as ``ctrl+l`` or ``alt+tab``."""
+    parts = _parse_combo(keys)
+    if not parts:
+        return {"success": False, "output": "Which keys should I press?"}
+    if len(parts) > 4:
+        return {"success": False, "output": "That's too many keys at once."}
+    if frozenset(parts) in _BLOCKED_COMBOS:
+        return {"success": False,
+                "output": f"I won't press {'+'.join(parts)} — use the dedicated "
+                          f"tool for closing apps or locking the screen."}
+    for part in parts:
+        if _VK.get(part) is None and len(part) != 1:
+            return {"success": False, "output": f"Unknown key: {part}"}
+    target = str(window or "").strip()
+    if target:
+        from tools.windows import _focus_window
+
+        focused = _focus_window(target, _ctx)
+        if not focused.get("success"):
+            return {"success": False,
+                    "output": focused.get("output")
+                    or f"I couldn't find a window called '{target}'."}
+        time.sleep(0.2)
+    try:
+        _send_hotkey(parts)
+    except Exception as exc:
+        return {"success": False, "output": f"Could not press {keys}: {exc}"}
+    combo = "+".join(parts)
+    where = f" in {target}" if target else ""
+    return {"success": True, "output": f"Pressed {combo}{where}.",
+            "data": {"keys": parts, "window": target}}
+
+
 # ---------------------------------------------------------------- time/info
 
 
@@ -304,6 +432,24 @@ def build_tools() -> list:
              description="Press a single key (e.g. enter, tab, space, esc, up, down).",
              parameters={"type": "object", "properties": {"key": {"type": "string"}},
                          "required": ["key"]}, handler=_press_key),
+        Tool(name="press_keys",
+             description=(
+                 "Press a keyboard shortcut or key combination, e.g. 'ctrl+l', "
+                 "'ctrl+shift+p', 'alt+tab', 'enter'. Focuses 'window' first when "
+                 "given. Use type_text/type_into_window for typing and press_key "
+                 "for a single key. Window-closing/locking combos are refused."
+             ),
+             parameters={
+                 "type": "object",
+                 "properties": {
+                     "keys": {"type": "string",
+                              "description": "Combination joined with '+', e.g. ctrl+l"},
+                     "window": {"type": "string",
+                                "description": "App or window-title fragment to focus first"},
+                 },
+                 "required": ["keys"],
+             },
+             handler=_press_keys),
         Tool(name="save_memory",
              description="Save a useful fact the user asked to remember.",
              parameters={"type": "object", "properties": {"content": {"type": "string"}},
