@@ -76,6 +76,8 @@ _TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
     "type_into_window": ("type", "typewrite", "insert", "search", "enter",
                          "window", "app", "application"),
     "press_key": ("press", "key", "keys", "hit", "hotkey", "shortcut"),
+    "rename_assistant": ("name", "named", "rename", "renamed", "called",
+                         "call", "yourself", "your"),
     "press_keys": ("press", "keys", "hotkey", "shortcut", "combination",
                    "combo", "ctrl", "alt", "shift"),
     "click_at": ("click", "mouse", "tap", "coordinate", "coordinates",
@@ -137,6 +139,9 @@ class ToolContext:
         self.last_browser: str = ""
         self.confirm: Callable[[str], bool] = lambda prompt: False
         self.log: Callable[[str], None] = lambda _msg: None
+        # Called after the assistant's name changes at runtime, so the host
+        # can re-arm anything that embedded it (the wake-word listener).
+        self.on_agent_renamed: Callable[[], None] = lambda: None
 
 
 @dataclass

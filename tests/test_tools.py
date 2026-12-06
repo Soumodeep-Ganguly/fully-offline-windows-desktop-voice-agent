@@ -706,6 +706,50 @@ def test_click_at_reports_bad_coordinates(monkeypatch):
     assert "outside" in result["output"]
 
 
+def test_rename_assistant_changes_name_and_wake_phrase(tmp_path):
+    from app.config import Settings
+    from tools import system as system_tools
+
+    context = make_context(tmp_path)
+    context.settings = Settings(path=tmp_path / "config.json")
+    rearmed = []
+    context.on_agent_renamed = lambda: rearmed.append(True)
+
+    result = system_tools._rename_assistant("  Max.  ", _ctx=context)
+
+    assert result["success"] is True
+    assert result["data"] == {"name": "Max", "wake_phrase": "Hey Max"}
+    assert "Hey Max" in result["output"]
+    assert context.settings.get("general.agent_name") == "Max"
+    # The host was told to re-arm the wake listener for the new phrase.
+    assert rearmed == [True]
+    assert Settings(path=tmp_path / "config.json").wake_phrase == "Hey Max"
+
+
+def test_rename_assistant_rejects_an_empty_name(tmp_path):
+    from app.config import Settings
+    from tools import system as system_tools
+
+    context = make_context(tmp_path)
+    context.settings = Settings(path=tmp_path / "config.json")
+
+    result = system_tools._rename_assistant("   ", _ctx=context)
+
+    assert result["success"] is False
+    assert context.settings.agent_name == "Luna"
+
+
+def test_rename_assistant_tool_is_registered_and_triggered():
+    from tools import system as system_tools
+
+    registry = ToolRegistry()
+    registry.register_many(system_tools.build_tools())
+    assert registry.get("rename_assistant").permission == PermissionLevel.SAFE
+    names = {schema["function"]["name"]
+             for schema in registry.schemas_for("your name is Max now")}
+    assert "rename_assistant" in names
+
+
 def test_ui_tools_explain_missing_uiautomation(monkeypatch):
     import tools.uia as uia
 

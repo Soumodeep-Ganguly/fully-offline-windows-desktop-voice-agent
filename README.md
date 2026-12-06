@@ -17,14 +17,14 @@ ever leaves your computer.
 | Voice activity detection | **Silero VAD** (ONNX Runtime), ~800 ms silence = speech end                           |
 | Text-to-speech           | **Kokoro** (ONNX, CPU) — Piper as an optional fallback                                |
 | Agent LLM                | **Ollama** — local model (e.g. `qwen3.5:4b`) offline; auto-switches to a **cloud model** (e.g. `deepseek-v4-flash:cloud`) when online. Optional hosted providers: **OpenAI, Groq, OpenRouter, Google Gemini** |
-| Tool calling             | Registered tools only — apps/windows, websites + browsers + YouTube playback, UI Automation (read/click controls), WhatsApp messages, VS Code typing, folders + file search, clipboard, notes, memory, timers, media keys, battery, screen lock, typing, time, system info (39 tools; see [TOOLS.md](TOOLS.md)) |
+| Tool calling             | Registered tools only — apps/windows, websites + browsers + YouTube playback, UI Automation (read/click controls), WhatsApp messages, VS Code typing, folders + file search, clipboard, notes, memory, timers, media keys, battery, screen lock, typing, time, system info (40 tools; see [TOOLS.md](TOOLS.md)) |
 | Media & volume           | Voice control of play/pause, next/previous, stop, mute and volume (media key taps)    |
 | Timers & reminders       | "set a timer for 5 minutes" — a tray balloon plus a spoken alert when it fires; persisted across restarts |
 | Memory                   | **SQLite** (conversations, messages, memories, notes, timers, install history)          |
 | UI                       | PySide6 floating always-on-top widget + system tray                                   |
 | Character                | Procedural anime avatar with lip sync, blinking, cursor gaze and facial emotions      |
 | Hotkeys                  | `CTRL+WINDOWS` push-to-talk, `CTRL+WINDOWS+SPACE` auto-stop, interrupt while speaking |
-| Wake word (hands-free)   | Off by default; say the phrase ("hey luna") to start listening — Whisper engine built in, openwakeword optional |
+| Wake word (hands-free)   | Off by default; say "Hey <assistant name>" (e.g. "hey luna") to start listening — Whisper engine built in, openwakeword optional |
 | Setup                    | Every-startup dependency + model detection with Yes/No install prompts                |
 
 **Privacy:** microphone audio, transcripts, conversations, and the database
@@ -170,16 +170,18 @@ the Start menu does not pop open during voice use.
 ### Hands-free wake word
 
 Turn it on from the tray (**Wake Word (hands-free)**) or in **Settings → Wake
-word** (enable, phrase, engine, threshold), then say the phrase (by default
-“hey luna”) — the assistant starts listening, no hotkey needed. Saving the
-dialog re-arms the listener, so a new phrase or engine applies immediately;
-the setting is persisted, so a restart keeps it on.
+word** (enable, engine, threshold), then say the phrase — the assistant starts
+listening, no hotkey needed. The phrase is always **“Hey” plus the assistant's
+name** (by default “hey luna”): rename it on the General page, in the setup
+wizard, or just by asking (“call yourself Max”), and the phrase follows. There
+is no separate phrase to edit, so it can never go stale. Saving the dialog or
+renaming re-arms the listener immediately, and the setting is persisted, so a
+restart keeps hands-free mode on.
 
 ```json
 "wakeword": {
   "enabled": false,
   "engine": "whisper",
-  "phrase": "hey luna",
   "sensitivity": 0.5,
   "threshold": 0.55,
   "cooldown_s": 3.0,
@@ -289,7 +291,7 @@ thinking and starts speaking ~8 s after you stop talking:
 | `llm.` setting | Default | Why |
 | --- | --- | --- |
 | `thinking` | `false` | Reasoning models (Qwen3.5, Gemma 4) otherwise emit hundreds of hidden chain-of-thought tokens *before* the first word — minutes on CPU. Set `true` for deeper answers at the cost of that wait. |
-| `tool_selection` | `auto` | Only the tool schemas the utterance could use are sent. All 39 together are ~2,500 prompt tokens, and Ollama re-reads the whole prompt whenever the user message changes (~19 s per turn). `all` sends every tool every time. |
+| `tool_selection` | `auto` | Only the tool schemas the utterance could use are sent. All 40 together are ~2,500 prompt tokens, and Ollama re-reads the whole prompt whenever the user message changes (~19 s per turn). `all` sends every tool every time. |
 | `max_reply_tokens` | `320` | Caps a rambling reply (and its spoken length); `0` removes the cap. |
 | `keep_alive` | `30m` | How long the model stays loaded; a reload costs tens of seconds on first use. |
 | `warm_on_start` | `true` | Loads the model in the background at startup so the first turn is not cold. |

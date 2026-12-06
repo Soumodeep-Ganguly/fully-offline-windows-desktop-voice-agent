@@ -14,12 +14,26 @@ from typing import Iterable
 
 DEFAULT_PHRASE = "hey luna"
 
+# Only the greeting is fixed; the rest of the phrase is the assistant's name.
+GREETING = "Hey"
+
 _WORD = re.compile(r"[a-z0-9']+")
 
 
 def normalize_text(text: str) -> str:
     """Lower-case and keep only words, so punctuation/casing never matter."""
     return " ".join(_WORD.findall((text or "").lower()))
+
+
+def phrase_for_name(name: str | None) -> str:
+    """The wake phrase for an assistant called ``name``: "Hey <name>".
+
+    The name is the single source of truth (setup wizard, Settings -> General,
+    or a conversational rename), so the phrase can never go stale: renaming
+    the assistant renames the wake phrase with it.
+    """
+    cleaned = " ".join(str(name or "").split())
+    return f"{GREETING} {cleaned}" if cleaned else DEFAULT_PHRASE
 
 
 def parse_phrases(value: str | Iterable[str] | None) -> list[str]:

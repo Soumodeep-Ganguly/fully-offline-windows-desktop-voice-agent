@@ -15,6 +15,7 @@ from typing import Any
 
 from utils.platform import app_data_dir, ensure_directories
 from utils.system import detect_hardware, recommended_worker_threads
+from wakeword.detector import phrase_for_name
 
 PROFILE = "LOW_RESOURCE_CPU"
 
@@ -91,6 +92,12 @@ class Settings:
                     self._data = _deep_merge(self._data, user)
             except (OSError, ValueError):
                 pass
+        # The wake phrase is derived from the assistant's name, so an old
+        # saved ``wakeword.phrase`` would only be a stale, ignored duplicate.
+        wake = self._data.get("wakeword")
+        if isinstance(wake, dict) and "phrase" in wake:
+            wake.pop("phrase", None)
+            self.save()
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -325,6 +332,20 @@ class Settings:
         """What the assistant is called (set during setup, changeable in
         Settings). Used in the agent's system prompt."""
         return self.get("general.agent_name", "Luna") or "Luna"
+
+    @property
+    def wake_phrase(self) -> str:
+        """The wake phrase, always "Hey <assistant name>".
+
+        Deliberately derived rather than stored: renaming the assistant
+        (setup wizard, Settings -> General, or asking it to rename itself)
+        changes the phrase immediately, with nothing left to keep in sync.
+        """
+        return self.wake_phrase_for(self.agent_name)
+
+    def wake_phrase_for(self, name: str) -> str:
+        """The phrase a name would produce — used to preview an unsaved edit."""
+        return phrase_for_name(name)
 
     @property
     def user_name(self) -> str:

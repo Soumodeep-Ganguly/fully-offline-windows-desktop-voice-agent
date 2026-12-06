@@ -395,6 +395,33 @@ def _search_memory(query: str, _ctx: ToolContext = None) -> dict:
     return {"success": True, "output": f"Found {len(rows)} memory item(s).", "data": {"memories": previews}}
 
 
+def _rename_assistant(name: str, _ctx: ToolContext = None) -> dict:
+    """Change what the assistant is called: "call yourself Max".
+
+    The wake phrase is "Hey <name>" and is derived from this value, so the
+    host is notified to re-arm the wake-word listener rather than storing a
+    phrase here.
+    """
+    ctx: ToolContext = _ctx
+    cleaned = " ".join(str(name or "").split()).strip(" .,!?:;\"'")
+    if not cleaned:
+        return {"success": False, "output": "What should I be called?"}
+    if len(cleaned) > 40:
+        return {"success": False, "output": "That name is too long — try something shorter."}
+    settings = ctx.settings
+    if settings is None:
+        return {"success": False, "output": "Settings are unavailable right now."}
+    settings.set("general.agent_name", cleaned)
+    settings.save()
+    ctx.on_agent_renamed()
+    phrase = settings.wake_phrase
+    return {
+        "success": True,
+        "output": f"I'm {cleaned} now. Say \"{phrase}\" to wake me.",
+        "data": {"name": cleaned, "wake_phrase": phrase},
+    }
+
+
 def build_tools() -> list:
     return [
         Tool(name="get_current_time", description="Return the current local time.",
@@ -403,6 +430,21 @@ def build_tools() -> list:
              parameters={"type": "object", "properties": {}}, handler=_get_current_date),
         Tool(name="get_system_info", description="Return OS, CPU, and RAM information.",
              parameters={"type": "object", "properties": {}}, handler=_get_system_info),
+        Tool(name="rename_assistant",
+             description=(
+                 "Change the assistant's own name, e.g. when the user says "
+                 "'your name is Max' or 'call yourself Jarvis'. The wake phrase "
+                 "becomes 'Hey <name>' automatically."
+             ),
+             parameters={
+                 "type": "object",
+                 "properties": {
+                     "name": {"type": "string",
+                              "description": "The new assistant name, e.g. Max"},
+                 },
+                 "required": ["name"],
+             },
+             handler=_rename_assistant),
         Tool(name="type_text",
              description=("Type text (any Unicode, including emoji) into the "
                           "focused window."),

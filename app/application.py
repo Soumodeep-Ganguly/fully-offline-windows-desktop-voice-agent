@@ -229,6 +229,9 @@ class VoiceAgentApplication(QApplication):
         self.tool_context.memory = self.memory
         self.tool_context.confirm = self.confirm_bridge.confirm
         self.tool_context.log = lambda m: log.info("%s", m)
+        # A spoken rename ("call yourself Max") changes the wake phrase, so the
+        # listener must be re-armed exactly as it is after Settings is saved.
+        self.tool_context.on_agent_renamed = self._on_agent_renamed
 
         # Timers persist in SQLite: the UI polls them once a second and
         # speaks when one is due (see _poll_timers). Restoring here keeps a
@@ -881,7 +884,22 @@ class VoiceAgentApplication(QApplication):
     # ------------------------------------------------------------ wake word
 
     def _wake_phrase(self) -> str:
-        return str(self.settings.get("wakeword.phrase", "hey luna") or "hey luna")
+        """Always "Hey <assistant name>" — see ``Settings.wake_phrase``."""
+        return self.settings.wake_phrase
+
+    def _on_agent_renamed(self) -> None:
+        """Re-arm everything that captured the assistant's name.
+
+        Called by the ``rename_assistant`` tool (a spoken rename) as well as
+        after the Settings dialog saves. The system prompt and the wake
+        phrase are both derived from ``general.agent_name``, so the listener
+        only has to be restarted and the cached labels refreshed.
+        """
+        self._update_tray_tooltip()
+        self._apply_wake_word_settings()
+        self._apply_mobile_settings()
+        log.info("assistant renamed to %r (wake phrase %r)",
+                 self.settings.agent_name, self._wake_phrase())
 
     def _start_wake_word(self) -> bool:
         """Open the background listener when the user has enabled it."""

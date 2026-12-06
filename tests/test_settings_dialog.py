@@ -67,19 +67,27 @@ def test_ollama_host_dropdown_and_custom_host_preserved(qapp, tmp_path):
 
 def test_wakeword_controls_show_the_saved_values(qapp, tmp_path):
     default = make_dialog(tmp_path)
-    assert default.ed_wake_phrase.text() == "hey luna"
+    assert default.lbl_wake_phrase.text().startswith("Hey Luna")
     assert default.cmb_wake_engine.currentData() == "whisper"
     assert default.spin_wake_threshold.value() == pytest.approx(0.55)
     assert default.chk_wake.isChecked() is False
 
-    saved = make_dialog(tmp_path, {"wakeword": {
-        "enabled": True, "engine": "openwakeword",
-        "phrase": "okay computer", "threshold": 0.7,
-    }})
+    saved = make_dialog(tmp_path, {
+        "general": {"agent_name": "Max"},
+        "wakeword": {"enabled": True, "engine": "openwakeword", "threshold": 0.7},
+    })
     assert saved.chk_wake.isChecked() is True
     assert saved.cmb_wake_engine.currentData() == "openwakeword"
-    assert saved.ed_wake_phrase.text() == "okay computer"
+    assert saved.lbl_wake_phrase.text().startswith("Hey Max")
     assert saved.spin_wake_threshold.value() == pytest.approx(0.7)
+
+
+def test_wake_phrase_label_follows_an_unsaved_name_edit(qapp, tmp_path):
+    dlg = make_dialog(tmp_path)
+    dlg.cmb_agent_name.setCurrentText("Jarvis")
+    assert dlg.lbl_wake_phrase.text().startswith("Hey Jarvis")
+    # The phrase field is read-only — there is nothing to type here.
+    assert not hasattr(dlg, "ed_wake_phrase")
 
 
 def test_wakeword_save_preserves_unexposed_keys(qapp, tmp_path):
@@ -87,7 +95,7 @@ def test_wakeword_save_preserves_unexposed_keys(qapp, tmp_path):
         "cooldown_s": 5.0, "interrupt_while_speaking": False,
     }})
     dlg.chk_wake.setChecked(True)
-    dlg.ed_wake_phrase.setText("okay computer")
+    dlg.cmb_agent_name.setCurrentText("Max")
     dlg.cmb_wake_engine.setCurrentIndex(
         dlg.cmb_wake_engine.findData("openwakeword"))
     dlg.spin_wake_threshold.setValue(0.7)
@@ -96,18 +104,22 @@ def test_wakeword_save_preserves_unexposed_keys(qapp, tmp_path):
     settings = dlg.settings
     assert settings.get("wakeword.enabled") is True
     assert settings.get("wakeword.engine") == "openwakeword"
-    assert settings.get("wakeword.phrase") == "okay computer"
     assert settings.get("wakeword.threshold") == pytest.approx(0.7)
+    # Renaming saved and the derived phrase followed; no phrase is stored.
+    assert settings.agent_name == "Max"
+    assert settings.wake_phrase == "Hey Max"
+    assert "phrase" not in settings.get("wakeword", {})
     # Keys the dialog does not expose must survive the save.
     assert settings.get("wakeword.cooldown_s") == 5.0
     assert settings.get("wakeword.interrupt_while_speaking") is False
 
 
-def test_blank_wake_phrase_falls_back_to_default(qapp, tmp_path):
+def test_blank_assistant_name_falls_back_to_luna(qapp, tmp_path):
     dlg = make_dialog(tmp_path)
-    dlg.ed_wake_phrase.setText("   ")
+    dlg.cmb_agent_name.setCurrentText("   ")
     dlg._save()
-    assert dlg.settings.get("wakeword.phrase") == "hey luna"
+    assert dlg.settings.agent_name == "Luna"
+    assert dlg.settings.wake_phrase == "Hey Luna"
 
 
 def test_mobile_page_shows_the_saved_values(qapp, tmp_path):

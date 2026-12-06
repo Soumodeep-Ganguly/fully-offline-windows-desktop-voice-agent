@@ -459,11 +459,72 @@ def test_saving_settings_stops_listening_when_disabled():
     assert calls == [("check", False), "stop"]
 
 
+def test_rename_rearms_the_listener_and_labels():
+    from app.application import VoiceAgentApplication
+
+    calls = []
+    app = SimpleNamespace(
+        settings=SimpleNamespace(agent_name="Max", wake_phrase="Hey Max"),
+        _update_tray_tooltip=lambda: calls.append("tooltip"),
+        _apply_wake_word_settings=lambda: calls.append("wake"),
+        _apply_mobile_settings=lambda: calls.append("mobile"),
+    )
+    app._wake_phrase = MethodType(VoiceAgentApplication._wake_phrase, app)
+    VoiceAgentApplication._on_agent_renamed(app)
+    assert calls == ["tooltip", "wake", "mobile"]
+
+
+def test_wake_phrase_comes_from_the_assistant_name():
+    from app.application import VoiceAgentApplication
+
+    app = SimpleNamespace(settings=SimpleNamespace(wake_phrase="Hey Max"))
+    assert VoiceAgentApplication._wake_phrase(app) == "Hey Max"
+
+
 def test_wakeword_defaults_are_off(tmp_path):
     from app.config import Settings
 
     settings = Settings(path=tmp_path / "config.json")
     assert settings.get("wakeword.enabled") is False
     assert settings.get("wakeword.engine") == "whisper"
-    assert settings.get("wakeword.phrase") == "hey luna"
     assert settings.get("wakeword.cooldown_s") == 3.0
+
+
+def test_phrase_is_hey_plus_the_assistant_name():
+    from wakeword.detector import DEFAULT_PHRASE, phrase_for_name
+
+    assert phrase_for_name("Luna") == "Hey Luna"
+    assert phrase_for_name("  Tony   Stark ") == "Hey Tony Stark"
+    assert phrase_for_name("") == DEFAULT_PHRASE
+    assert phrase_for_name(None) == DEFAULT_PHRASE
+
+
+def test_wake_phrase_follows_a_rename_and_is_not_stored(tmp_path):
+    from app.config import Settings
+
+    settings = Settings(path=tmp_path / "config.json")
+    assert settings.wake_phrase == "Hey Luna"
+
+    settings.set("general.agent_name", "Max")
+    settings.save()
+    assert settings.wake_phrase == "Hey Max"
+    # Nothing to keep in sync: the phrase is derived, never persisted.
+    assert "phrase" not in settings.get("wakeword", {})
+    assert "phrase" not in Settings(path=tmp_path / "config.json").get("wakeword", {})
+
+
+def test_legacy_saved_phrase_is_dropped_and_ignored(tmp_path):
+    import json
+
+    from app.config import Settings
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({
+        "general": {"agent_name": "Nova"},
+        "wakeword": {"phrase": "okay computer"},
+    }), encoding="utf-8")
+
+    settings = Settings(path=path)
+    assert settings.wake_phrase == "Hey Nova"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert "phrase" not in saved["wakeword"]

@@ -821,12 +821,28 @@ class SettingsDialog(QDialog):
             ("Auto-stop", self.ed_auto),
         ])
 
+    def _wake_phrase_text(self) -> str:
+        """The phrase shown here is derived, never stored: "Hey <name>"."""
+        name_box = getattr(self, "cmb_agent_name", None)
+        name = name_box.currentText() if name_box is not None else self.settings.agent_name
+        return self.settings.wake_phrase_for(name)
+
+    def _update_wake_phrase_label(self, *_args) -> None:
+        label = getattr(self, "lbl_wake_phrase", None)
+        if label is None:
+            return
+        label.setText(f"{self._wake_phrase_text()}  (follows the assistant name)")
+
     def _build_wakeword(self) -> None:
         s = self.settings
         self.chk_wake = QCheckBox("Listen for the wake phrase")
         self.chk_wake.setChecked(bool(s.get("wakeword.enabled", False)))
-        self.ed_wake_phrase = QLineEdit(str(s.get("wakeword.phrase", "hey luna")))
-        self.ed_wake_phrase.setPlaceholderText("hey luna")
+        self.lbl_wake_phrase = QLabel()
+        self.lbl_wake_phrase.setWordWrap(True)
+        self._update_wake_phrase_label()
+        name_box = getattr(self, "cmb_agent_name", None)
+        if name_box is not None:
+            name_box.currentTextChanged.connect(self._update_wake_phrase_label)
 
         self.cmb_wake_engine = QComboBox()
         self.cmb_wake_engine.addItem("Whisper (built in)", "whisper")
@@ -841,14 +857,16 @@ class SettingsDialog(QDialog):
         self.spin_wake_threshold.setDecimals(2)
         self.spin_wake_threshold.setValue(float(s.get("wakeword.threshold", 0.55)))
 
-        hint = QLabel("Threshold applies to the openwakeword engine; the Whisper "
+        hint = QLabel("The phrase is always 'Hey' plus the assistant's name from "
+                      "the General page, so renaming it renames the phrase too. "
+                      "Threshold applies to the openwakeword engine; the Whisper "
                       "engine matches the phrase in the transcript. Changes take "
                       "effect when you save.")
         hint.setWordWrap(True)
 
         self._add_tab("Wake word", [
             ("Enable hands-free listening", self.chk_wake),
-            ("Phrase", self.ed_wake_phrase),
+            ("Phrase", self.lbl_wake_phrase),
             ("Engine", self.cmb_wake_engine),
             ("Threshold", self.spin_wake_threshold),
             ("", hint),
@@ -1037,7 +1055,6 @@ class SettingsDialog(QDialog):
             "wakeword": {
                 "enabled": self.chk_wake.isChecked(),
                 "engine": self.cmb_wake_engine.currentData() or "whisper",
-                "phrase": self.ed_wake_phrase.text().strip() or "hey luna",
                 "threshold": round(self.spin_wake_threshold.value(), 2),
             },
             "mobile": {

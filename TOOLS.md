@@ -4,7 +4,7 @@ Every capability the assistant can act on is a registered tool. The LLM never
 runs code directly: it emits a tool name plus JSON arguments, and
 `ToolRegistry.execute` (`tools/registry.py`) validates, confirms and runs it.
 
-40 tools are defined; **39 are registered at startup** and `run_shell_command`
+41 tools are defined; **40 are registered at startup** and `run_shell_command`
 is registered only when `tools.shell_enabled` is on (default: off).
 
 `*` marks a required argument. Argument types are the ones declared in the
@@ -51,6 +51,12 @@ silently.
 | `press_keys` | safe | `keys*` (string) — key combo such as `ctrl+shift+p` or `win+d`; up to 4 keys, destructive combos (`alt+f4`, `ctrl+w`, `win+l`, …) are rejected; `window` (string — app/title fragment to focus first) |
 | `save_memory` | safe | `content*` (string) — persists a fact the user asks to remember |
 | `search_memory` | safe | `query*` (string) — returns up to 10 matches |
+| `rename_assistant` | safe | `name*` (string, max 40 chars) — changes what the assistant is called, e.g. "call yourself Max" |
+
+The assistant's name has one source of truth: `general.agent_name`. The wake
+phrase is always `Hey <name>` and is **derived**, never stored, so renaming the
+assistant (setup wizard, Settings → General, or `rename_assistant`) renames the
+wake phrase with it and the listener is re-armed immediately.
 
 ## Desktop helpers — `tools/desktop.py`
 
